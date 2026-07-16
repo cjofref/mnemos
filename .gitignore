@@ -1,0 +1,39 @@
+# memory-mcp — tool repo .gitignore
+# ----------------------------------
+# This gitignore is for the *tool* repo, not for your knowledge base.
+# Your knowledge base gets its own .gitignore.
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.egg-info/
+build/
+dist/
+
+# Local dev
+.venv/
+venv/
+env/
+.env
+.env.*
+
+# Editor / OS
+.DS_Store
+Thumbs.db
+*.swp
+*~
+.idea/
+.vscode/
+
+# Runtime artifacts (these belong in /tmp, not the repo)
+*.pid
+*.lock
+*.log
+
+# Node (only relevant if someone adds a JS bridge)
+node_modules/

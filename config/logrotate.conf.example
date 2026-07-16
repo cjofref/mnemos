@@ -1,0 +1,29 @@
+# logrotate config for Memory MCP server and cron logs.
+# Usage: run daily via
+#   /usr/sbin/logrotate -s /tmp/logrotate.memory_mcp.state \
+#     /home/cj/.hermes/profiles/kevin-agnes/scripts/logrotate.conf
+#
+# The nightly_reindex.sh also does its own rotation of /tmp/memory_mcp_nightly.log
+# (at 5MB, keep 4). This file covers the *server* log, which nightly does NOT rotate.
+
+/tmp/memory_mcp.log {
+    size 10M
+    rotate 4
+    missingok
+    notifempty
+    copytruncate
+    compress
+    delaycompress
+    su cj cj
+}
+
+/tmp/memory_mcp_nightly.log {
+    size 10M
+    rotate 4
+    missingok
+    notifempty
+    copytruncate
+    compress
+    delaycompress
+    su cj cj
+}

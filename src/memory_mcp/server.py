@@ -1,0 +1,1172 @@
+#!/usr/bin/env python3
+"""
+memory_mcp_server.py — Unified Memory MCP Server
+================================================
+Exposes graphify knowledge graph + Obsidian vault + memory files
+as MCP tools via HTTP (StreamableHTTP).
+
+Based on autoresearch principles:
+  - Fixed: graphify graph, obsidian vault, memory files
+  - Optimizable: query strategy, source priority, caching
+  - Metric: Memory Coherence Score (MCS)
+
+Usage:
+  python memory_mcp_server.py --port 8765
+  Then connect from any MCP client: http://host:8765/mcp
+
+Requirements: mcp, graphify (already in hermes-agent venv)
+"""
+
+import os
+import re
+import time
+import json
+import errno
+import shutil
+import subprocess
+from pathlib import Path
+from datetime import datetime
+
+# ─── Paths (env-configurable — see docs/CONFIG.md) ──────────────────────
+#
+# Set MEMORY_KB_DIR to point at your knowledge base root. Everything else
+# derives from it. Individual overrides are also honored — useful for tests
+# or split-filesystem deployments.
+#
+def _envpath(key: str, default: Path) -> Path:
+    v = os.environ.get(key)
+    return Path(v).expanduser().resolve() if v else default
+
+KNOWLEDGE_BASE = _envpath("MEMORY_KB_DIR", (Path.home() / "knowledge-base").resolve())
+GRAPH_JSON     = _envpath("MEMORY_GRAPH_JSON",     KNOWLEDGE_BASE / "graphify-out" / "graph.json")
+LABELS_JSON    = _envpath("MEMORY_LABELS_JSON",    KNOWLEDGE_BASE / "graphify-out" / ".graphify_labels.json")
+OBSIDIAN_VAULT = _envpath("MEMORY_OBSIDIAN_VAULT", KNOWLEDGE_BASE / "graphify-out" / "obsidian")
+MEMORY_DIR     = _envpath("MEMORY_DIR",            KNOWLEDGE_BASE / "memory")
+CHARLAS_DIR    = _envpath("MEMORY_CHARLAS_DIR",    KNOWLEDGE_BASE / "charlas")
+NOTES_DIR      = _envpath("MEMORY_NOTES_DIR",      KNOWLEDGE_BASE / "notes")
+SESSIONS_DIR   = _envpath("MEMORY_SESSIONS_DIR",   MEMORY_DIR / "sessions")
+TRASH_DIR      = _envpath("MEMORY_TRASH_DIR",      KNOWLEDGE_BASE / ".trash")
+MCS_LOG        = _envpath("MEMORY_MCS_LOG",        MEMORY_DIR / "mcs-log.jsonl")
+CHANGELOG      = _envpath("MEMORY_CHANGELOG",      MEMORY_DIR / "changelog.jsonl")
+INDEX_STATE    = _envpath("MEMORY_INDEX_STATE",    MEMORY_DIR / ".index_state.json")
+INDEX_LOCK     = _envpath("MEMORY_INDEX_LOCK",     Path("/tmp/memory_mcp_index.lock"))
+
+# Graphify binary — usually on PATH after `source venv/bin/activate`. Override
+# to a specific binary path via MEMORY_GRAPHIFY_BIN, or add extra dirs to
+# MEMORY_GRAPHIFY_EXTRA_PATH (colon-separated) so the wrapper can find it.
+GRAPHIFY_BIN        = os.environ.get("MEMORY_GRAPHIFY_BIN", "graphify")
+GRAPHIFY_EXTRA_PATH = os.environ.get("MEMORY_GRAPHIFY_EXTRA_PATH", "")
+
+# ─── Helpers ─────────────────────────────────────────────────────────────
+
+def _run_graphify(cmd_args: list[str], timeout: int = 30) -> str:
+    """Run a graphify CLI command and return stdout."""
+    env = dict(os.environ)
+    if GRAPHIFY_EXTRA_PATH:
+        env["PATH"] = GRAPHIFY_EXTRA_PATH + ":" + env.get("PATH", "")
+    try:
+        result = subprocess.run(
+            [GRAPHIFY_BIN] + cmd_args,
+            capture_output=True, text=True, timeout=timeout,
+            cwd=str(KNOWLEDGE_BASE),
+            env=env,
+        )
+        return result.stdout.strip() or result.stderr.strip()
+    except FileNotFoundError:
+        return (
+            f"Error: '{GRAPHIFY_BIN}' not found on PATH. Set MEMORY_GRAPHIFY_BIN to "
+            "an absolute path or MEMORY_GRAPHIFY_EXTRA_PATH to a directory containing it."
+        )
+    except Exception as e:
+        return f"Error: {e}"
+
+
+def _load_graph_stats() -> dict:
+    """Load basic graph stats from graph.json."""
+    try:
+        with open(GRAPH_JSON) as f:
+            g = json.load(f)
+        communities = set()
+        for node in g.get("nodes", []):
+            c = node.get("community")
+            if c is not None:
+                communities.add(c)
+        return {
+            "nodes": len(g.get("nodes", [])),
+            "edges": len(g.get("links", [])),
+            "communities": len(communities),
+            "labels_loaded": LABELS_JSON.exists(),
+        }
+    except Exception as e:
+        return {"error": str(e), "nodes": 0, "edges": 0, "communities": 0}
+
+
+def _load_labels() -> dict:
+    """Load community labels."""
+    if LABELS_JSON.exists():
+        with open(LABELS_JSON) as f:
+            return json.load(f)
+    return {}
+
+
+def _list_obsidian_notes(pattern: str | None = None) -> list[dict]:
+    """List obsidian vault notes, optionally filtered."""
+    notes = []
+    for md_file in sorted(OBSIDIAN_VAULT.glob("*.md")):
+        if md_file.name.startswith("_COMMUNITY_"):
+            continue
+        name = md_file.stem
+        if pattern and pattern.lower() not in name.lower():
+            continue
+        stat = md_file.stat()
+        notes.append({
+            "name": name,
+            "path": str(md_file),
+            "size_kb": round(stat.st_size / 1024, 1),
+            "modified": datetime.fromtimestamp(stat.st_mtime).isoformat(),
+        })
+    return notes
+
+
+def _read_obsidian_note(name: str) -> str:
+    """Read a specific obsidian note by name."""
+    md_file = OBSIDIAN_VAULT / f"{name}.md"
+    if md_file.exists():
+        return md_file.read_text(encoding="utf-8")
+    # Fuzzy search
+    for f in OBSIDIAN_VAULT.glob("*.md"):
+        if name.lower() in f.stem.lower():
+            return f.read_text(encoding="utf-8")
+    return f"Note '{name}' not found in vault."
+
+
+def _search_obsidian(query: str) -> list[dict]:
+    """Full-text search across all obsidian notes."""
+    results = []
+    for md_file in OBSIDIAN_VAULT.glob("*.md"):
+        if md_file.name.startswith("_COMMUNITY_"):
+            continue
+        try:
+            content = md_file.read_text(encoding="utf-8")
+        except Exception:
+            continue
+        if query.lower() in content.lower():
+            # Find the matching lines
+            lines = content.split("\n")
+            matches = [l.strip() for l in lines if query.lower() in l.lower()]
+            results.append({
+                "name": md_file.stem,
+                "match_count": len(matches),
+                "snippets": matches[:5],
+            })
+    return sorted(results, key=lambda r: r["match_count"], reverse=True)
+
+
+def _read_memory_file(name: str | None = None) -> str:
+    """Read memory/*.md files. Includes sessions/ subdirectory."""
+    if name:
+        # Try direct match first, then rglob for subdirs (e.g. sessions/YYYY-MM-DD.md)
+        candidate = MEMORY_DIR / (name if name.endswith(".md") else f"{name}.md")
+        if candidate.exists() and candidate.is_file():
+            return candidate.read_text(encoding="utf-8")
+        for f in MEMORY_DIR.rglob("*.md"):
+            if f.name == name or f.name == f"{name}.md" or f.stem == name:
+                return f.read_text(encoding="utf-8")
+        return f"Memory file '{name}' not found."
+    # List all — include subdirs, show relative path
+    if not MEMORY_DIR.exists():
+        return "No memory files."
+    files = sorted(MEMORY_DIR.rglob("*.md"))
+    return "\n".join(
+        f"- {f.relative_to(MEMORY_DIR)} ({f.stat().st_size} bytes)" for f in files
+    ) or "No memory files."
+
+
+def _read_charlas(name: str | None = None) -> str:
+    """Read charlas/*.md files."""
+    if name:
+        f = CHARLAS_DIR / name if name.endswith(".md") else CHARLAS_DIR / f"{name}.md"
+        if f.exists():
+            return f.read_text(encoding="utf-8")
+        return f"Charlas file '{name}' not found."
+    files = sorted(CHARLAS_DIR.glob("*.md")) if CHARLAS_DIR.exists() else []
+    return "\n".join(f"- {f.name} ({f.stat().st_size} bytes)" for f in files) or "No charlas files."
+
+
+def _program_md() -> str:
+    """Read the memory program.md (autoresearch style)."""
+    f = MEMORY_DIR / "program.md"
+    if f.exists():
+        return f.read_text(encoding="utf-8")
+    return "No program.md found. Run memory setup first."
+
+
+# ─── Write helpers ───────────────────────────────────────────────────────
+
+_SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9._\- áéíóúñÁÉÍÓÚÑüÜ]")
+
+
+def _iso_now() -> str:
+    """Timezone-aware ISO 8601 timestamp with local offset (e.g. 2026-07-16T11:21:02-03:00)."""
+    return datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def _append_changelog(tool: str, target: str, bytes_written: int = 0, summary: str = "", extra: dict | None = None) -> None:
+    """Non-blocking append of a write event to the timeline. Failures never break the caller."""
+    entry = {
+        "timestamp": _iso_now(),
+        "tool": tool,
+        "target": target,
+        "bytes": int(bytes_written or 0),
+        "summary": (summary or "")[:240],
+    }
+    if extra:
+        entry.update(extra)
+    try:
+        CHANGELOG.parent.mkdir(parents=True, exist_ok=True)
+        with open(CHANGELOG, "a", encoding="utf-8") as fp:
+            fp.write(json.dumps(entry, ensure_ascii=False) + "\n")
+    except Exception:
+        pass
+
+
+def _write_index_state(status: str, duration_sec: float, trigger: str = "manual", error: str = "") -> None:
+    state = {
+        "last_run": _iso_now(),
+        "status": status,
+        "trigger": trigger,
+        "duration_sec": round(float(duration_sec), 2),
+        "graph_stats": _load_graph_stats(),
+    }
+    if error:
+        state["error"] = error[:500]
+    try:
+        INDEX_STATE.parent.mkdir(parents=True, exist_ok=True)
+        INDEX_STATE.write_text(json.dumps(state, indent=2, ensure_ascii=False), encoding="utf-8")
+    except Exception:
+        pass
+
+
+def _acquire_index_lock() -> tuple[bool, str]:
+    """Try to acquire the index lock. Returns (ok, reason). Stale locks (dead PID) are cleared."""
+    if INDEX_LOCK.exists():
+        try:
+            pid = int(INDEX_LOCK.read_text().strip() or "0")
+            if pid > 0:
+                try:
+                    os.kill(pid, 0)
+                    return False, f"Index already running (PID {pid})"
+                except OSError as e:
+                    if e.errno == errno.ESRCH:
+                        INDEX_LOCK.unlink(missing_ok=True)  # stale
+                    else:
+                        return False, f"Cannot check lock owner: {e}"
+        except (ValueError, OSError):
+            INDEX_LOCK.unlink(missing_ok=True)
+    try:
+        INDEX_LOCK.write_text(str(os.getpid()))
+        return True, "acquired"
+    except Exception as e:
+        return False, f"Cannot write lock: {e}"
+
+
+def _release_index_lock() -> None:
+    try:
+        INDEX_LOCK.unlink(missing_ok=True)
+    except Exception:
+        pass
+
+
+def _safe_filename(name: str) -> str:
+    """Sanitize a filename: strip path components and disallow control chars."""
+    name = os.path.basename(name or "").strip()
+    name = _SAFE_NAME_RE.sub("", name)
+    return name
+
+
+def _resolve_under(root: Path, filename: str, default_ext: str = ".md") -> Path | None:
+    """Resolve `filename` inside `root`, refusing traversal outside the root."""
+    if not filename:
+        return None
+    safe = _safe_filename(filename)
+    if not safe:
+        return None
+    if not safe.endswith(default_ext):
+        safe = safe + default_ext
+    candidate = (root / safe).resolve()
+    root_r = root.resolve()
+    if root_r != candidate and root_r not in candidate.parents:
+        return None
+    return candidate
+
+
+def _append_markdown(path: Path, content: str, title: str | None) -> str:
+    """Append markdown content, adding a header block. Never overwrites."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    ts = _iso_now()
+    if path.exists() and path.stat().st_size > 0:
+        header = f"\n\n---\n\n## {title} — {ts}\n\n" if title else f"\n\n---\n\n_{ts}_\n\n"
+    else:
+        first = title or path.stem
+        header = f"# {first}\n\n_Created: {ts}_\n\n"
+    with open(path, "a", encoding="utf-8") as fp:
+        fp.write(header + content.rstrip() + "\n")
+    return f"Appended {len(content)} chars to {path.relative_to(KNOWLEDGE_BASE)} (total: {path.stat().st_size} bytes)"
+
+
+# ─── MCP Server ──────────────────────────────────────────────────────────
+
+from mcp.server.fastmcp import FastMCP
+
+_SERVER_INSTRUCTIONS = """Memory Unified Server — 23 tools for durable read/write over a knowledge system
+(graphify graph + Obsidian vault + memory/*.md + charlas/*.md + notes/*.md).
+
+Every write is logged with a TZ-aware timestamp in `memory/changelog.jsonl` — the
+timeline() tool reads that to answer historical questions. The graph auto-reindexes
+each night at 3am Chile time (nightly_reindex.sh cron); index_status() reports the
+last run.
+
+READ FIRST — before answering anything that needs prior knowledge:
+  1. Always start with `unified_search(query)`. It covers graph + vault + memory + charlas at once.
+  2. Drill down only if insufficient: `query_knowledge_graph`, `explain_node`, `find_path`,
+     `search_obsidian_vault`, `read_note`, `read_memory`, `read_charlas`, `get_program`.
+
+WRITE WHEN durable information appears (NOT every turn — be selective):
+  - Fact / decision / learning worth remembering across sessions →
+      `append_memory(content, title)`  (defaults to today's YYYY-MM-DD.md).
+  - NEW named entity or concept worth indexing in the graph →
+      `create_note(name, content)`  followed by  `refresh_graph()`.
+  - Material for talks/presentations →
+      `add_charla(content, title)`.
+  - End of a substantive session →
+      `save_session(summary, client, tags)`.
+  - If the query required 3+ turns to answer correctly →
+      `record_mcs(question, turns, precision='low', sources, notes)` for the autoresearch loop.
+
+OBSERVE / AUDIT:
+  - `timeline(from_date, to_date, tool_filter, limit)` — chronological view of every write.
+    Answers: "what happened on YYYY-MM-DD?", "when did we last touch topic X?".
+  - `search_timeline(query, from_date, to_date, limit)` — full-text over changelog
+    (matches inside tool/target/summary). Use when you know a keyword but not a date.
+  - `summarize_day(date, save=False)` — heuristic day summary grouped by tool.
+    Set save=True to persist to notes/day-YYYY-MM-DD.md so it enters the graph.
+  - `index_status()` — last graph reindex report (timestamp, duration, status, trigger).
+    Call this BEFORE a manual refresh_graph to avoid duplicate work right after the cron.
+
+CORRECT / DELETE:
+  - `delete_note(target, reason)` — soft-delete inside memory/, charlas/, or notes/.
+    Files move to `.trash/` (reversible). Never edits the changelog history — the
+    delete event is a new entry. Confirm intent with the user before calling.
+
+RULES:
+  - Do NOT call `refresh_graph()` on every turn — it takes 30-120s.
+  - File names are basename-only; path traversal is blocked. Never pass absolute paths or `..`.
+  - `create_note` refuses to overwrite by default. Ask before setting `overwrite=true`.
+  - `graphify-out/obsidian/` is regenerated by `refresh_graph`; never write to it directly.
+  - When a user teaches you something new, PREFER writing it down over just remembering it in the conversation.
+
+FILOSOFÍA: this system runs an autoresearch loop (see `get_program()`). Its metric is
+MCS = relevant-info / turns-needed. Every write helps future MCS; every low-MCS turn should
+be logged with `record_mcs` so the strategy layer can improve."""
+
+mcp = FastMCP(
+    name=os.environ.get("MEMORY_MCP_NAME", "Memory Unified Server"),
+    instructions=_SERVER_INSTRUCTIONS,
+    host=os.environ.get("MEMORY_MCP_HOST", "0.0.0.0"),
+    port=int(os.environ.get("MEMORY_MCP_PORT", "8765")),
+    streamable_http_path=os.environ.get("MEMORY_MCP_PATH", "/mcp"),
+)
+
+@mcp.tool()
+def query_knowledge_graph(question: str, mode: str = "bfs", depth: int = 3, token_budget: int = 2000) -> str:
+    """Query the knowledge graph (graphify). Returns relevant nodes and edges.
+    
+    Args:
+        question: Natural language question or keywords
+        mode: 'bfs' for broad context, 'dfs' to trace a specific path
+        depth: Traversal depth (1-6)
+        token_budget: Max output tokens
+    """
+    args = ["query", question, f"--{mode}", f"--budget", str(token_budget),
+            "--graph", str(GRAPH_JSON)]
+    return _run_graphify(args)
+
+
+@mcp.tool()
+def explain_node(label: str) -> str:
+    """Get full details of a specific node and its direct connections.
+    
+    Args:
+        label: Node label or ID to look up (e.g. 'Monitor One', 'Agrosuper')
+    """
+    return _run_graphify(["explain", label, "--graph", str(GRAPH_JSON)])
+
+
+@mcp.tool()
+def find_path(source: str, target: str, max_hops: int = 8) -> str:
+    """Find the shortest path between two concepts in the knowledge graph.
+    
+    Args:
+        source: Starting concept (e.g. 'Monitor One')
+        target: Target concept (e.g. 'Agrosuper')
+        max_hops: Maximum hops to consider
+    """
+    return _run_graphify(["path", source, target, "--graph", str(GRAPH_JSON)])
+
+
+@mcp.tool()
+def get_community(community_id: int) -> str:
+    """Get all nodes in a specific community by its numeric ID.
+    
+    Args:
+        community_id: Community ID (0-indexed by size). Use memory_stats() to see labels.
+    """
+    args = ["--graph", str(GRAPH_JSON)]
+    # Use graphify explain on the community
+    labels = _load_labels()
+    cid_str = str(community_id)
+    if cid_str in labels:
+        return f"Community {community_id}: {labels[cid_str]}\n\n" + _run_graphify(
+            ["query", f"Show all nodes in community {community_id}", "--bfs",
+             "--graph", str(GRAPH_JSON), "--budget", "3000"])
+    return _run_graphify(
+        ["query", f"Show all nodes in community {community_id}", "--bfs",
+         "--graph", str(GRAPH_JSON), "--budget", "3000"])
+
+
+@mcp.tool()
+def memory_stats() -> str:
+    """Get unified memory statistics: graph, vault, memory files, charlas."""
+    graph = _load_graph_stats()
+    labels = _load_labels()
+    notes = _list_obsidian_notes()
+    mem_files = sorted(MEMORY_DIR.glob("*.md")) if MEMORY_DIR.exists() else []
+    charlas_files = sorted(CHARLAS_DIR.glob("*.md")) if CHARLAS_DIR.exists() else []
+    
+    lines = [
+        "# Memory System Stats",
+        "",
+        "## Knowledge Graph",
+        f"- Nodes: {graph.get('nodes', '?')}",
+        f"- Edges: {graph.get('edges', '?')}",
+        f"- Communities: {graph.get('communities', '?')}",
+        f"- Labels: {'✅ ' + str(len(labels)) if labels else '❌ none'}",
+    ]
+    if labels:
+        lines.append("- Community labels:")
+        for cid, name in sorted(labels.items(), key=lambda x: int(x[0])):
+            lines.append(f"  - [{cid}] {name}")
+    
+    lines += [
+        "",
+        "## Obsidian Vault",
+        f"- Notes: {len(notes)}",
+        f"- Vault path: {OBSIDIAN_VAULT}",
+        "",
+        "## Memory Files",
+    ]
+    for f in mem_files:
+        lines.append(f"- {f.name}")
+    if not mem_files:
+        lines.append("- (none)")
+    
+    lines += ["", "## Charlas", ""]
+    for f in charlas_files:
+        lines.append(f"- {f.name}")
+    if not charlas_files:
+        lines.append("- (none)")
+    
+    lines += ["", "## Program", f"- {MEMORY_DIR / 'program.md'} {'✅' if (MEMORY_DIR / 'program.md').exists() else '❌'}"]
+
+    # User-created notes (source docs for the graph)
+    user_notes = sorted(NOTES_DIR.glob("*.md")) if NOTES_DIR.exists() else []
+    lines += ["", "## User Notes (notes/)"]
+    for f in user_notes:
+        lines.append(f"- {f.name}")
+    if not user_notes:
+        lines.append("- (none)")
+
+    # Session checkpoints
+    session_files = sorted(SESSIONS_DIR.glob("*.md")) if SESSIONS_DIR.exists() else []
+    lines += ["", f"## Session checkpoints ({len(session_files)})"]
+    for f in session_files[-5:]:
+        lines.append(f"- {f.name}")
+
+    # MCS log
+    mcs_count = 0
+    if MCS_LOG.exists():
+        try:
+            mcs_count = sum(1 for _ in open(MCS_LOG, encoding="utf-8"))
+        except Exception:
+            pass
+    lines += ["", f"## MCS log", f"- Samples: {mcs_count}"]
+
+    return "\n".join(lines)
+
+
+@mcp.tool()
+def search_obsidian_vault(query: str) -> str:
+    """Full-text search across all Obsidian vault notes.
+    
+    Args:
+        query: Search term (case-insensitive)
+    """
+    results = _search_obsidian(query)
+    if not results:
+        return f"No results for '{query}' in vault."
+    
+    lines = [f"# Search results for '{query}' ({len(results)} matches)", ""]
+    for r in results[:10]:
+        lines.append(f"## {r['name']} ({r['match_count']} matches)")
+        for s in r['snippets'][:3]:
+            lines.append(f"  - {s[:200]}")
+        lines.append("")
+    return "\n".join(lines)
+
+
+@mcp.tool()
+def read_note(name: str) -> str:
+    """Read a specific Obsidian vault note by name.
+    
+    Args:
+        name: Note name (case-insensitive partial match, e.g. 'Monitor One')
+    """
+    return _read_obsidian_note(name)
+
+
+@mcp.tool()
+def list_notes(filter: str = "") -> str:
+    """List all notes in the Obsidian vault, optionally filtered.
+    
+    Args:
+        filter: Optional filter string (case-insensitive)
+    """
+    notes = _list_obsidian_notes(filter if filter else None)
+    lines = [f"# Vault Notes ({len(notes)} total)", ""]
+    for n in notes:
+        lines.append(f"- {n['name']} ({n['size_kb']} KB)")
+    return "\n".join(lines)
+
+
+@mcp.tool()
+def read_memory(name: str = "") -> str:
+    """Read a memory file or list all memory files.
+    
+    Args:
+        name: Optional filename (e.g. '2026-07-16.md'). Empty = list all.
+    """
+    return _read_memory_file(name if name else None)
+
+
+@mcp.tool()
+def read_charlas(name: str = "") -> str:
+    """Read a charlas file or list all charlas files.
+    
+    Args:
+        name: Optional filename (e.g. 'ideas-fundacionales.md'). Empty = list all.
+    """
+    return _read_charlas(name if name else None)
+
+
+@mcp.tool()
+def get_program() -> str:
+    """Read the memory program.md — the 'source code' for the memory optimization loop."""
+    return _program_md()
+
+
+@mcp.tool()
+def unified_search(query: str) -> str:
+    """Search ALL memory sources simultaneously: graph + vault + memory files + charlas.
+    
+    Args:
+        query: Search term (case-insensitive)
+    """
+    results = []
+    
+    # 1. Graphify
+    g_result = _run_graphify(["query", query, "--bfs", "--budget", "1000", "--graph", str(GRAPH_JSON)])
+    if g_result and "Error" not in g_result:
+        results.append(f"## Knowledge Graph\n{g_result[:800]}")
+    
+    # 2. Obsidian vault
+    vault = _search_obsidian(query)
+    if vault:
+        v_lines = ["## Obsidian Vault", ""]
+        for r in vault[:5]:
+            v_lines.append(f"- **{r['name']}** ({r['match_count']} matches)")
+        results.append("\n".join(v_lines))
+    
+    # 3. Memory files (recursive: includes sessions/ and any other subdir)
+    if MEMORY_DIR.exists():
+        mem_matches = []
+        for f in MEMORY_DIR.rglob("*.md"):
+            try:
+                content = f.read_text(encoding="utf-8")
+            except Exception:
+                continue
+            if query.lower() in content.lower():
+                mem_matches.append(f"- {f.relative_to(MEMORY_DIR)}")
+        if mem_matches:
+            results.append("## Memory Files\n" + "\n".join(mem_matches[:8]))
+    
+    # 4. Charlas
+    if CHARLAS_DIR.exists():
+        charla_matches = []
+        for f in CHARLAS_DIR.glob("*.md"):
+            content = f.read_text(encoding="utf-8")
+            if query.lower() in content.lower():
+                charla_matches.append(f"- {f.name}")
+        if charla_matches:
+            results.append("## Charlas\n" + "\n".join(charla_matches[:5]))
+    
+    if not results:
+        return f"No results for '{query}' across any memory source."
+    
+    return f"# Unified Search: '{query}'\n\n" + "\n\n".join(results)
+
+
+# ─── Write tools (persist things the LLM should not forget) ─────────────
+
+@mcp.tool()
+def append_memory(content: str, file: str = "", title: str = "") -> str:
+    """Append content to a memory file. Creates the file if new. Never overwrites.
+
+    Use for durable facts, decisions, learnings, or turn-by-turn notes that
+    should survive across sessions and clients.
+
+    Args:
+        content: Markdown content to append (required, non-empty).
+        file: Filename inside memory/. Defaults to today's YYYY-MM-DD.md.
+              Path traversal is blocked; only basenames are accepted.
+        title: Optional section header for the appended block.
+    """
+    if not content or not content.strip():
+        return "Error: content is empty"
+    if not file:
+        file = f"{datetime.now().date().isoformat()}.md"
+    path = _resolve_under(MEMORY_DIR, file)
+    if path is None:
+        return f"Error: invalid filename '{file}'"
+    result = _append_markdown(path, content, title or None)
+    _append_changelog(
+        "append_memory",
+        str(path.relative_to(KNOWLEDGE_BASE)),
+        bytes_written=len(content),
+        summary=title or content[:120],
+    )
+    return result
+
+
+@mcp.tool()
+def add_charla(content: str, file: str = "", title: str = "") -> str:
+    """Append an idea or section to a charlas/ file. Creates it if new.
+
+    Use for talk-ready material: framings, one-liners, story beats, references.
+
+    Args:
+        content: Markdown content to append (required).
+        file: Filename inside charlas/. Defaults to 'ideas-fundacionales.md'.
+        title: Optional section header for the appended block.
+    """
+    if not content or not content.strip():
+        return "Error: content is empty"
+    if not file:
+        file = "ideas-fundacionales.md"
+    path = _resolve_under(CHARLAS_DIR, file)
+    if path is None:
+        return f"Error: invalid filename '{file}'"
+    result = _append_markdown(path, content, title or None)
+    _append_changelog(
+        "add_charla",
+        str(path.relative_to(KNOWLEDGE_BASE)),
+        bytes_written=len(content),
+        summary=title or content[:120],
+    )
+    return result
+
+
+@mcp.tool()
+def create_note(name: str, content: str, overwrite: bool = False) -> str:
+    """Create a new source note in knowledge-base/notes/. Fails if it exists (unless overwrite=True).
+
+    Notes here become part of the knowledge graph after refresh_graph() runs.
+    Use for structured knowledge: entities, concepts, projects, people, events.
+    Prefer [[Wikilinks]] to connect the note to existing concepts.
+
+    Args:
+        name: Note name without .md (e.g. 'Monitor One', 'Deployment 2026-07-16').
+        content: Markdown body. Wikilinks encouraged: [[Other Note]].
+        overwrite: If True, replace an existing note. Default False.
+    """
+    if not name or not name.strip():
+        return "Error: name is empty"
+    if not content or not content.strip():
+        return "Error: content is empty"
+    path = _resolve_under(NOTES_DIR, name)
+    if path is None:
+        return f"Error: invalid note name '{name}'"
+    if path.exists() and not overwrite:
+        return f"Error: note '{path.name}' already exists. Pass overwrite=true or pick another name."
+    path.parent.mkdir(parents=True, exist_ok=True)
+    body = f"# {path.stem}\n\n_Created: {_iso_now()}_\n\n" + content.strip() + "\n"
+    path.write_text(body, encoding="utf-8")
+    _append_changelog(
+        "create_note",
+        f"notes/{path.name}",
+        bytes_written=path.stat().st_size,
+        summary=content[:120],
+        extra={"overwrote": overwrite},
+    )
+    return (
+        f"Note created: notes/{path.name} ({path.stat().st_size} bytes). "
+        "Call refresh_graph() to index it in the knowledge graph."
+    )
+
+
+@mcp.tool()
+def save_session(summary: str, client: str = "", tags: str = "") -> str:
+    """Persist an end-of-session summary. Great for the last turn of a chat.
+
+    Args:
+        summary: What happened (decisions, code changes, learnings, next steps).
+        client: LLM client name — e.g. 'claude-desktop', 'claude-code', 'chatgpt',
+                'lmstudio', 'openclaw', 'hermes'. Free-form; used only for filename.
+        tags: Comma-separated tags — e.g. 'mcp,fix,deployment'.
+    """
+    if not summary or not summary.strip():
+        return "Error: summary is empty"
+    now = datetime.now()
+    date = now.date().isoformat()
+    time = now.strftime("%H%M%S")
+    client_slug = _safe_filename(client) or "unknown"
+    fname = f"{date}-{time}-{client_slug}.md"
+    path = _resolve_under(SESSIONS_DIR, fname)
+    if path is None:
+        return "Error: could not resolve session path"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tag_list = [t.strip() for t in tags.split(",") if t.strip()]
+    frontmatter = [
+        "---",
+        f"date: {date}",
+        f"time: {time}",
+        f"client: {client_slug}",
+        f"tags: [{', '.join(tag_list)}]",
+        "---",
+        "",
+        f"# Session {date} {time} ({client_slug})",
+        "",
+    ]
+    path.write_text("\n".join(frontmatter) + summary.strip() + "\n", encoding="utf-8")
+    _append_changelog(
+        "save_session",
+        f"memory/sessions/{fname}",
+        bytes_written=path.stat().st_size,
+        summary=summary[:180],
+        extra={"client": client_slug, "tags": tag_list},
+    )
+    return f"Session saved: memory/sessions/{fname}"
+
+
+@mcp.tool()
+def refresh_graph(export_vault: bool = True, trigger: str = "manual") -> str:
+    """Rebuild the knowledge graph so new/updated sources are indexed. Takes 30-120s.
+
+    Uses a file lock (/tmp/memory_mcp_index.lock) to prevent concurrent runs
+    (e.g. a live LLM call while the 3am cron is running).
+
+    Args:
+        export_vault: Also regenerate the Obsidian vault view. Default True.
+        trigger: Free-form label for state/changelog ('manual', 'cron:nightly', 'agent:hermes').
+    """
+    ok, reason = _acquire_index_lock()
+    if not ok:
+        return f"Refused: {reason}. Try again in a moment or check /tmp/memory_mcp_index.lock."
+
+    start = time.time()
+    try:
+        steps = []
+        r1 = _run_graphify(["update", ".", "--force"], timeout=240)
+        steps.append("update:\n" + (r1[-500:] if len(r1) > 500 else r1))
+        r2 = _run_graphify(
+            ["cluster-only", ".", "--graph", str(GRAPH_JSON)], timeout=180
+        )
+        steps.append("cluster-only:\n" + (r2[-500:] if len(r2) > 500 else r2))
+        if export_vault:
+            r3 = _run_graphify(
+                [
+                    "export", "obsidian",
+                    "--graph", str(GRAPH_JSON),
+                    "--labels", str(LABELS_JSON),
+                    "--dir", str(OBSIDIAN_VAULT),
+                ],
+                timeout=180,
+            )
+            steps.append("export obsidian:\n" + (r3[-500:] if len(r3) > 500 else r3))
+        stats = _load_graph_stats()
+        duration = time.time() - start
+        _write_index_state("ok", duration, trigger=trigger)
+        _append_changelog(
+            "refresh_graph",
+            "graphify-out/graph.json",
+            bytes_written=GRAPH_JSON.stat().st_size if GRAPH_JSON.exists() else 0,
+            summary=f"{stats.get('nodes','?')} nodes, {stats.get('edges','?')} edges, {duration:.1f}s",
+            extra={"trigger": trigger, "duration_sec": round(duration, 2)},
+        )
+        return "\n\n".join(steps) + f"\n\nGraph rebuilt in {duration:.1f}s. Stats: {stats}"
+    except Exception as e:
+        duration = time.time() - start
+        _write_index_state("error", duration, trigger=trigger, error=str(e))
+        _append_changelog(
+            "refresh_graph",
+            "graphify-out/graph.json",
+            summary=f"ERROR: {e}",
+            extra={"trigger": trigger, "status": "error"},
+        )
+        raise
+    finally:
+        _release_index_lock()
+
+
+@mcp.tool()
+def record_mcs(question: str, turns: int, precision: str, sources: str = "", notes: str = "") -> str:
+    """Log a Memory Coherence Score sample for the autoresearch loop (program.md).
+
+    Args:
+        question: The question that required memory to answer.
+        turns: How many turns it took to answer correctly.
+        precision: One of 'high' | 'medium' | 'low' | 'wrong'.
+        sources: Comma-separated sources used (e.g. 'graphify,vault,memory').
+        notes: Optional observation about what worked or failed.
+    """
+    if not question or not question.strip():
+        return "Error: question is empty"
+    precision = precision.strip().lower()
+    if precision not in {"high", "medium", "low", "wrong"}:
+        return "Error: precision must be one of high|medium|low|wrong"
+    entry = {
+        "timestamp": _iso_now(),
+        "question": question.strip(),
+        "turns": int(turns),
+        "precision": precision,
+        "sources": [s.strip() for s in sources.split(",") if s.strip()],
+        "notes": notes.strip(),
+    }
+    MCS_LOG.parent.mkdir(parents=True, exist_ok=True)
+    with open(MCS_LOG, "a", encoding="utf-8") as fp:
+        fp.write(json.dumps(entry, ensure_ascii=False) + "\n")
+    _append_changelog(
+        "record_mcs",
+        "memory/mcs-log.jsonl",
+        summary=f"turns={turns} precision={precision}",
+        extra={"turns": int(turns), "precision": precision},
+    )
+    return f"MCS logged: turns={turns} precision={precision} sources={entry['sources']}"
+
+
+@mcp.tool()
+def timeline(from_date: str = "", to_date: str = "", tool_filter: str = "", limit: int = 50) -> str:
+    """Show a chronological timeline of memory writes and reindex operations.
+
+    Reads memory/changelog.jsonl. Every write tool + refresh_graph adds an entry.
+    Newest first. Use this to answer "what happened on YYYY-MM-DD?" or "when did we
+    last touch topic X?".
+
+    Args:
+        from_date: ISO date filter, inclusive (e.g. '2026-07-01'). Empty = no lower bound.
+        to_date:   ISO date filter, inclusive (e.g. '2026-07-16'). Empty = no upper bound.
+        tool_filter: Comma-separated tool names to include (e.g. 'append_memory,save_session').
+                     Empty = all tools.
+        limit: Max entries to return (newest first). Default 50, max 500.
+    """
+    if not CHANGELOG.exists():
+        return "No changelog yet. Timeline starts as soon as any write tool is called."
+    filters = {t.strip() for t in tool_filter.split(",") if t.strip()}
+    limit = max(1, min(int(limit or 50), 500))
+    entries: list[dict] = []
+    try:
+        with open(CHANGELOG, encoding="utf-8") as fp:
+            for line in fp:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    e = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                ts = e.get("timestamp", "")
+                date_part = ts[:10]
+                if from_date and date_part < from_date:
+                    continue
+                if to_date and date_part > to_date:
+                    continue
+                if filters and e.get("tool") not in filters:
+                    continue
+                entries.append(e)
+    except Exception as e:
+        return f"Error reading changelog: {e}"
+
+    entries.reverse()
+    entries = entries[:limit]
+    if not entries:
+        return "No timeline entries match the filters."
+
+    lines = [
+        f"# Timeline ({len(entries)} entries, newest first)",
+        "",
+        f"_from={from_date or 'anytime'}  to={to_date or 'now'}  tools={tool_filter or 'all'}  limit={limit}_",
+        "",
+    ]
+    for e in entries:
+        ts = e.get("timestamp", "?")
+        tool_name = e.get("tool", "?")
+        target = e.get("target", "?")
+        summary = e.get("summary", "")
+        bytes_written = e.get("bytes", 0)
+        extra = ""
+        if e.get("client"):
+            extra += f" client={e['client']}"
+        if e.get("trigger"):
+            extra += f" trigger={e['trigger']}"
+        if e.get("precision"):
+            extra += f" precision={e['precision']}"
+        lines.append(f"- **{ts}** `{tool_name}` → {target} ({bytes_written}b){extra}")
+        if summary:
+            lines.append(f"  > {summary}")
+    return "\n".join(lines)
+
+
+@mcp.tool()
+def search_timeline(query: str, from_date: str = "", to_date: str = "", limit: int = 30) -> str:
+    """Full-text search across changelog entries. Combines temporal view with content search.
+
+    Use this for questions like "when did we last talk about X?" or "show all my
+    write events mentioning 'deployment'". Searches inside `summary`, `target`, and `tool` fields.
+
+    Args:
+        query: Substring to look for (case-insensitive). Required.
+        from_date: ISO date lower bound, inclusive (e.g. '2026-07-01').
+        to_date:   ISO date upper bound, inclusive.
+        limit: Max entries to return, newest first. Default 30, max 200.
+    """
+    if not query or not query.strip():
+        return "Error: query is empty"
+    if not CHANGELOG.exists():
+        return "No changelog yet."
+    q = query.strip().lower()
+    limit = max(1, min(int(limit or 30), 200))
+    hits: list[dict] = []
+    try:
+        with open(CHANGELOG, encoding="utf-8") as fp:
+            for line in fp:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    e = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                date_part = e.get("timestamp", "")[:10]
+                if from_date and date_part < from_date:
+                    continue
+                if to_date and date_part > to_date:
+                    continue
+                haystack = " ".join(str(e.get(k, "")) for k in ("tool", "target", "summary")).lower()
+                if q in haystack:
+                    hits.append(e)
+    except Exception as e:
+        return f"Error reading changelog: {e}"
+
+    hits.reverse()
+    hits = hits[:limit]
+    if not hits:
+        return f"No timeline entries matched '{query}'."
+    lines = [f"# Timeline search for '{query}' ({len(hits)} hits)", ""]
+    for e in hits:
+        ts = e.get("timestamp", "?")
+        lines.append(f"- **{ts}** `{e.get('tool','?')}` → {e.get('target','?')}")
+        if e.get("summary"):
+            lines.append(f"  > {e['summary']}")
+    return "\n".join(lines)
+
+
+@mcp.tool()
+def delete_note(target: str, reason: str = "") -> str:
+    """Soft-delete a file from memory/, charlas/, or notes/. Moves it to .trash/ (reversible).
+
+    The changelog records the deletion (with the file's final bytes) so the timeline
+    reflects it. Nothing is permanently erased — recover manually from
+    ~/knowledge-base/.trash/ if needed.
+
+    Args:
+        target: Relative path from knowledge-base/. Examples:
+            'memory/2026-07-10.md', 'notes/Some Concept.md', 'charlas/notes.md',
+            'memory/sessions/2026-07-16-112102-claude-code.md'.
+        reason: Optional explanation kept in the changelog.
+    """
+    if not target or not target.strip():
+        return "Error: target is empty"
+    # Only allow deletion inside the three write roots (plus sessions subdir)
+    candidate = (KNOWLEDGE_BASE / target).resolve()
+    allowed_roots = [MEMORY_DIR.resolve(), CHARLAS_DIR.resolve(), NOTES_DIR.resolve()]
+    if not any(root == candidate or root in candidate.parents for root in allowed_roots):
+        return f"Error: '{target}' is outside memory/, charlas/, notes/. Deletion refused."
+    if not candidate.exists():
+        return f"Error: '{target}' does not exist."
+    if not candidate.is_file():
+        return f"Error: '{target}' is not a file (directories not deletable)."
+
+    # Move to .trash preserving the relative structure and timestamping
+    rel = candidate.relative_to(KNOWLEDGE_BASE)
+    ts = datetime.now().strftime("%Y%m%dT%H%M%S")
+    trash_target = TRASH_DIR / f"{ts}_{rel.as_posix().replace('/', '__')}"
+    trash_target.parent.mkdir(parents=True, exist_ok=True)
+    size = candidate.stat().st_size
+    shutil.move(str(candidate), str(trash_target))
+
+    _append_changelog(
+        "delete_note",
+        str(rel),
+        bytes_written=-size,
+        summary=(reason or "")[:200] or f"soft-deleted → {trash_target.relative_to(KNOWLEDGE_BASE)}",
+        extra={"trash_path": str(trash_target.relative_to(KNOWLEDGE_BASE)), "reason": reason},
+    )
+    return f"Soft-deleted {rel} → .trash/{trash_target.name} ({size} bytes recoverable)."
+
+
+@mcp.tool()
+def summarize_day(date: str = "", save: bool = False) -> str:
+    """Heuristic summary of a day's activity from the changelog. Groups by tool.
+
+    Useful for reviewing "what did I capture yesterday?" or building an audit trail.
+    Optionally saves as `notes/day-YYYY-MM-DD.md` (source-of-truth for the graph).
+
+    Args:
+        date: ISO date (YYYY-MM-DD). Empty = today.
+        save: If True, writes a summary note to notes/day-<date>.md and calls the
+              changelog. Does NOT auto-refresh_graph — do that yourself if you want
+              it indexed today (or wait for the nightly cron).
+    """
+    if not date:
+        date = datetime.now().date().isoformat()
+    if not re.match(r"^\d{4}-\d{2}-\d{2}$", date):
+        return f"Error: date must be YYYY-MM-DD, got '{date}'"
+    if not CHANGELOG.exists():
+        return f"No changelog yet — nothing to summarize for {date}."
+
+    entries: list[dict] = []
+    try:
+        with open(CHANGELOG, encoding="utf-8") as fp:
+            for line in fp:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    e = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if e.get("timestamp", "")[:10] == date:
+                    entries.append(e)
+    except Exception as e:
+        return f"Error reading changelog: {e}"
+
+    if not entries:
+        return f"No changelog entries for {date}."
+
+    # Group by tool
+    by_tool: dict[str, list[dict]] = {}
+    total_bytes = 0
+    for e in entries:
+        by_tool.setdefault(e.get("tool", "?"), []).append(e)
+        total_bytes += int(e.get("bytes", 0) or 0)
+
+    lines = [
+        f"# Day summary — {date}",
+        "",
+        f"_Generated: {_iso_now()}_",
+        "",
+        f"**Total events:** {len(entries)}  |  **Bytes touched:** {total_bytes}  |  **Distinct tools:** {len(by_tool)}",
+        "",
+    ]
+    order = sorted(by_tool.keys(), key=lambda k: (-len(by_tool[k]), k))
+    for tool_name in order:
+        items = by_tool[tool_name]
+        lines += [f"## {tool_name} ({len(items)})", ""]
+        for e in items:
+            ts = e.get("timestamp", "?")[11:19]  # HH:MM:SS
+            target = e.get("target", "?")
+            summary = e.get("summary", "")
+            snippet = f"  > {summary}" if summary else ""
+            lines.append(f"- `{ts}` {target}")
+            if snippet:
+                lines.append(snippet)
+        lines.append("")
+
+    body = "\n".join(lines).rstrip() + "\n"
+
+    if save:
+        note_name = f"day-{date}"
+        path = _resolve_under(NOTES_DIR, note_name)
+        if path is None:
+            return "Error: could not resolve save path"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(body, encoding="utf-8")
+        _append_changelog(
+            "summarize_day",
+            f"notes/{path.name}",
+            bytes_written=path.stat().st_size,
+            summary=f"day summary for {date} ({len(entries)} events)",
+        )
+        return body + f"\n\n_Saved to notes/{path.name}. Run refresh_graph() to index._"
+
+    return body
+
+
+@mcp.tool()
+def index_status() -> str:
+    """Report the last graph reindex: when it ran, how long it took, whether it succeeded, and current graph stats.
+
+    Reads memory/.index_state.json (written by refresh_graph and by nightly_reindex.sh).
+    Useful for health checks and for deciding whether to trigger a manual refresh.
+    """
+    if not INDEX_STATE.exists():
+        return (
+            "No index state recorded yet. The graph exists (built externally) but no "
+            "refresh_graph() has been observed by this server. Run it once to seed state, "
+            "or wait for the nightly cron."
+        )
+    try:
+        return INDEX_STATE.read_text(encoding="utf-8")
+    except Exception as e:
+        return f"Error reading index state: {e}"
+
+
+# ─── Main ────────────────────────────────────────────────────────────────
+
+def main():
+    import argparse
+    default_port = int(os.environ.get("MEMORY_MCP_PORT", "8765"))
+    default_host = os.environ.get("MEMORY_MCP_HOST", "0.0.0.0")
+    parser = argparse.ArgumentParser(description="Unified Memory MCP Server")
+    parser.add_argument("--port", type=int, default=default_port,
+                        help=f"HTTP port (default: {default_port}, env MEMORY_MCP_PORT)")
+    parser.add_argument("--host", default=default_host,
+                        help=f"Bind address (default: {default_host}, env MEMORY_MCP_HOST)")
+    parser.add_argument("--transport", default="streamable-http",
+                        choices=["streamable-http", "stdio"],
+                        help="Transport mode (default: streamable-http for multi-client)")
+    args = parser.parse_args()
+
+    # Update port/host before running (CLI args override env)
+    mcp.settings.host = args.host
+    mcp.settings.port = args.port
+
+    print(f"🧠 Memory MCP Server starting on {args.host}:{args.port}")
+    print(f"   Knowledge base: {KNOWLEDGE_BASE}")
+    print(f"   Graph: {_load_graph_stats()}")
+    print(f"   Vault: {len(_list_obsidian_notes())} notes")
+    
+    mcp.run(transport=args.transport)
+
+
+if __name__ == "__main__":
+    main()
