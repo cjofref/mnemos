@@ -1350,6 +1350,20 @@ def memory_health() -> str:
     note_files = sorted(NOTES_DIR.glob("*.md")) if NOTES_DIR.exists() else []
     note_stems = {f.stem.lower() for f in note_files}
     known: set[str] = {_norm(f.stem) for f in note_files}
+    # Frontmatter aliases also resolve wikilinks — e.g. [[Tecnoandina SpA]] points
+    # at notes/Tecnoandina.md via its `aliases`. Without this every alias reference
+    # is reported as a false broken link.
+    _alias_re = re.compile(r"^aliases:\s*\[([^\]]*)\]", re.MULTILINE)
+    for f in note_files:
+        try:
+            am = _alias_re.search(f.read_text(encoding="utf-8")[:600])
+        except Exception:
+            continue
+        if am:
+            for a in am.group(1).split(","):
+                a = _norm(a)
+                if a:
+                    known.add(a)
     if OBSIDIAN_VAULT.exists():
         for vf in OBSIDIAN_VAULT.glob("*.md"):
             n = _norm(vf.stem)
@@ -1379,12 +1393,17 @@ def memory_health() -> str:
             if t and t not in known:
                 findings["wikilinks_rotos"].append(target.strip())
 
-    # 4. Name collisions active(notes) vs frozen layers
+    # 4. Name collisions active(notes) vs frozen layers.
+    # _cold/ is the cold archive of entities already promoted to notes/ — it is
+    # excluded from the graph via .graphifyignore, so a notes/ note + a _cold/
+    # file is NOT a collision (it's the intended end state). Skip it.
     frozen_stems: dict[str, str] = {}
     for layer in FROZEN_LAYERS:
         d = KNOWLEDGE_BASE / layer
         if d.exists():
             for f in d.rglob("*.md"):
+                if "_cold" in f.parts:
+                    continue
                 frozen_stems.setdefault(f.stem.lower(), f"{layer}/…/{f.name}")
     for stem in note_stems:
         if stem in frozen_stems:
@@ -1396,6 +1415,8 @@ def memory_health() -> str:
         d = KNOWLEDGE_BASE / layer
         if d.exists():
             for f in d.rglob("*.md"):
+                if "_cold" in f.parts:  # promotions land here via git mv — not a policy violation
+                    continue
                 try:
                     if f.stat().st_mtime > cutoff:
                         findings["escritura_en_congelada"].append(str(f.relative_to(KNOWLEDGE_BASE)))
