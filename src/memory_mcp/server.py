@@ -402,13 +402,20 @@ def _append_markdown(path: Path, content: str, title: str | None) -> str:
 
 from mcp.server.fastmcp import FastMCP
 
-_SERVER_INSTRUCTIONS = """Memory Unified Server — 23 tools for durable read/write over a knowledge system
+_SERVER_INSTRUCTIONS = """Memory Unified Server — 24 tools for durable read/write over a knowledge system
 (graphify graph + Obsidian vault + memory/*.md + charlas/*.md + notes/*.md).
+
+THE STANDARD: all writes follow `memory/STANDARD.md` (read it once via read_memory("STANDARD")).
+Core principle — Cristóbal NEVER starts from scratch; he builds on the same base.
+So: ALWAYS `unified_search` before creating, and EXTEND what exists instead of
+duplicating. Preserve the WHY, not just the WHAT. Connect everything with
+[[wikilinks]] + provenance so any agent can trace what was done and why. Never
+silently overwrite a conflicting fact — leave it for the nightly Ciclo de Sueño
+to raise with Cristóbal.
 
 Every write is logged with a TZ-aware timestamp in `memory/changelog.jsonl` — the
 timeline() tool reads that to answer historical questions. The graph auto-reindexes
-each night at 3am Chile time (nightly_reindex.sh cron); index_status() reports the
-last run.
+each night (Ciclo de Sueño, Chile time); index_status() reports the last run.
 
 READ FIRST — before answering anything that needs prior knowledge:
   1. Always start with `unified_search(query)`. It covers graph + vault + memory + charlas at once.
@@ -418,8 +425,10 @@ READ FIRST — before answering anything that needs prior knowledge:
 WRITE WHEN durable information appears (NOT every turn — be selective):
   - Fact / decision / learning worth remembering across sessions →
       `append_memory(content, title)`  (defaults to today's YYYY-MM-DD.md).
-  - NEW named entity or concept worth indexing in the graph →
-      `create_note(name, content)`  followed by  `refresh_graph()`.
+  - NEW named entity or concept worth indexing in the graph → (only after
+      `unified_search` confirms it doesn't already exist — else extend that one)
+      `create_note(name, content, type=…, tags=…, source=…, related=…)` then `refresh_graph()`.
+      Pass `type` (STANDARD §3.1) and `source`/`related` so the note is traceable.
   - Material for talks/presentations →
       `add_charla(content, title)`.
   - End of a substantive session →
@@ -436,6 +445,8 @@ OBSERVE / AUDIT:
     Set save=True to persist to notes/day-YYYY-MM-DD.md so it enters the graph.
   - `index_status()` — last graph reindex report (timestamp, duration, status, trigger).
     Call this BEFORE a manual refresh_graph to avoid duplicate work right after the cron.
+  - `memory_health()` — audit conformance to STANDARD.md (orphan notes, missing
+    frontmatter, broken wikilinks, layer collisions, stale index). Read-only.
 
 CORRECT / DELETE:
   - `delete_note(target, reason)` — soft-delete inside memory/, charlas/, or notes/.
@@ -782,17 +793,70 @@ def add_charla(content: str, file: str = "", title: str = "") -> str:
     return result
 
 
-@mcp.tool()
-def create_note(name: str, content: str, overwrite: bool = False) -> str:
-    """Create a new source note in knowledge-base/notes/. Fails if it exists (unless overwrite=True).
+# Note standard — see memory/STANDARD.md §3. Valid `type` values for notes/.
+VALID_NOTE_TYPES = {
+    # entities
+    "person", "company", "client", "project", "concept",
+    # EOS
+    "rock", "issue", "todo", "scorecard", "milestone", "l10", "process", "kpi",
+    # temporal / records
+    "event", "meeting", "session", "dream",
+}
 
-    Notes here become part of the knowledge graph after refresh_graph() runs.
-    Use for structured knowledge: entities, concepts, projects, people, events.
-    Prefer [[Wikilinks]] to connect the note to existing concepts.
+
+def _yaml_list(value: str) -> str:
+    """Turn a comma/semicolon-separated string into an inline YAML list `[a, b]`."""
+    items = [x.strip() for x in re.split(r"[;,]", value or "") if x.strip()]
+    return "[" + ", ".join(items) + "]"
+
+
+def _build_note_frontmatter(name: str, type_: str, status: str,
+                            tags: str, aliases: str, source: str, related: str) -> str:
+    """Synthesize STANDARD-compliant YAML frontmatter. Never rejects — coerces
+    empties to sensible defaults so a note always ends up traceable."""
+    t = (type_ or "concept").strip().lower()  # default: concept (never blank)
+    st = (status or "active").strip().lower()
+    lines = [
+        "---",
+        f"type: {t}",
+        f"status: {st}",
+        f"date: {datetime.now().date().isoformat()}",
+        f"aliases: {_yaml_list(aliases)}",
+        f"tags: {_yaml_list(tags)}",
+        f"source: {(source or 'manual').strip()}",
+        f"related: {_yaml_list(related)}",
+        "---",
+    ]
+    return "\n".join(lines)
+
+
+@mcp.tool()
+def create_note(name: str, content: str, type: str = "", status: str = "active",
+                tags: str = "", aliases: str = "", source: str = "",
+                related: str = "", overwrite: bool = False) -> str:
+    """Create a STANDARD-compliant source note in knowledge-base/notes/.
+
+    Follows memory/STANDARD.md: emits YAML frontmatter for traceability, so any
+    agent can later trace WHAT was recorded and WHY. ALWAYS `unified_search` first
+    and extend an existing note instead of duplicating (Cristóbal builds on the
+    base, never from scratch). Prefer [[Wikilinks]] in the body to connect it.
+
+    If `content` already begins with a `---` YAML block, it is written verbatim
+    (the caller supplied its own frontmatter). Otherwise frontmatter is synthesized
+    from the args below and prepended. Never rejects on metadata — it normalizes.
 
     Args:
-        name: Note name without .md (e.g. 'Monitor One', 'Deployment 2026-07-16').
+        name: Note name without .md (e.g. 'Monitor One', 'Rock Q3 SLA Tracking').
         content: Markdown body. Wikilinks encouraged: [[Other Note]].
+        type: One of STANDARD §3.1 (person/company/client/project/concept, EOS:
+              rock/issue/todo/scorecard/milestone/l10/process/kpi, event/meeting/
+              session/dream). Defaults to 'concept' if blank.
+        status: active | archived | draft. Default 'active'.
+        tags: Comma-separated topical tags (e.g. 'comercial, agrosuper').
+        aliases: Comma-separated alternate names (improves graph matching).
+        source: Provenance — where it came from (chat:claude-code, a frozen-layer
+                path, 'manual', 'sleep-cycle'). Default 'manual'.
+        related: Comma-separated related entities (also reflect as [[wikilinks]]).
         overwrite: If True, replace an existing note. Default False.
     """
     if not name or not name.strip():
@@ -803,21 +867,39 @@ def create_note(name: str, content: str, overwrite: bool = False) -> str:
     if path is None:
         return f"Error: invalid note name '{name}'"
     if path.exists() and not overwrite:
-        return f"Error: note '{path.name}' already exists. Pass overwrite=true or pick another name."
+        return (f"Error: note '{path.name}' already exists. `unified_search` and extend it, "
+                "or pass overwrite=true / pick another name.")
     path.parent.mkdir(parents=True, exist_ok=True)
-    body = f"# {path.stem}\n\n_Created: {_iso_now()}_\n\n" + content.strip() + "\n"
+
+    body_in = content.strip()
+    if body_in.startswith("---"):
+        # Caller supplied its own frontmatter — respect it verbatim.
+        body = body_in + "\n"
+    else:
+        fm = _build_note_frontmatter(name, type, status, tags, aliases, source, related)
+        body = f"{fm}\n\n# {path.stem}\n\n> Fuente de verdad para esta entidad.\n\n{body_in}\n"
     path.write_text(body, encoding="utf-8")
+
+    # Soft advisory (never blocks the write) so drift is visible immediately.
+    notes_advice = []
+    t = (type or "").strip().lower()
+    if t and t not in VALID_NOTE_TYPES:
+        notes_advice.append(f"⚠️ type '{t}' is not in the STANDARD enum (§3.1)")
+    if "[[" not in body and not (related or "").strip():
+        notes_advice.append("⚠️ no [[wikilinks]] nor related — this note is an orphan (not traceable)")
+
     _append_changelog(
         "create_note",
         f"notes/{path.name}",
         bytes_written=path.stat().st_size,
         summary=content[:120],
-        extra={"overwrote": overwrite},
+        extra={"overwrote": overwrite, "type": t or "concept"},
     )
-    return (
-        f"Note created: notes/{path.name} ({path.stat().st_size} bytes). "
-        "Call refresh_graph() to index it in the knowledge graph."
-    )
+    msg = (f"Note created: notes/{path.name} ({path.stat().st_size} bytes). "
+           "Call refresh_graph() to index it.")
+    if notes_advice:
+        msg += "\n" + "\n".join(notes_advice)
+    return msg
 
 
 @mcp.tool()
@@ -1235,6 +1317,139 @@ def index_status() -> str:
         return INDEX_STATE.read_text(encoding="utf-8")
     except Exception as e:
         return f"Error reading index state: {e}"
+
+
+# Frozen (read-only) layers — see memory/STANDARD.md §1. No new writes here.
+FROZEN_LAYERS = ["minionvault-active", "markdown", "raw", "transcripts", "prompts"]
+_TYPE_RE = re.compile(r"^type:\s*([A-Za-z0-9_-]+)", re.MULTILINE)
+_WIKILINK_RE = re.compile(r"\[\[([^\]|#]+)")
+
+
+@mcp.tool()
+def memory_health() -> str:
+    """Audit the memory system against memory/STANDARD.md (read-only, no changes).
+
+    Same checks the nightly Ciclo de Sueño runs, available on demand: notes/ missing
+    frontmatter or a valid `type`, orphan notes (no [[wikilinks]]/related), broken
+    wikilinks, name collisions between active and frozen layers, recent writes into
+    frozen layers, and graph-index freshness. Reports findings; fixes nothing."""
+    findings: dict[str, list[str]] = {
+        "sin_frontmatter": [], "type_invalido": [], "huerfanos": [],
+        "wikilinks_rotos": [], "colisiones_capa": [], "escritura_en_congelada": [],
+    }
+
+    import unicodedata
+
+    def _norm(s: str) -> str:
+        """Casefold + strip accents + collapse whitespace so [[Cristobal Jofre]]
+        matches 'Cristóbal Jofre' and single/double spaces don't create false breaks."""
+        s = unicodedata.normalize("NFKD", (s or "").strip())
+        s = "".join(c for c in s if not unicodedata.combining(c)).lower()
+        return re.sub(r"\s+", " ", s)
+
+    note_files = sorted(NOTES_DIR.glob("*.md")) if NOTES_DIR.exists() else []
+    note_stems = {f.stem.lower() for f in note_files}
+    known: set[str] = {_norm(f.stem) for f in note_files}
+    if OBSIDIAN_VAULT.exists():
+        for vf in OBSIDIAN_VAULT.glob("*.md"):
+            n = _norm(vf.stem)
+            known.add(n)
+            mm = re.match(r"(.+)_\d+$", n)   # graphify _N reference-node suffix
+            if mm:
+                known.add(mm.group(1))
+
+    # 1-3. Per-note conformance
+    for f in note_files:
+        try:
+            text = f.read_text(encoding="utf-8")
+        except Exception:
+            continue
+        head = text[:600]
+        if not text.lstrip().startswith("---"):
+            findings["sin_frontmatter"].append(f.name)
+        else:
+            m = _TYPE_RE.search(head)
+            if not m or m.group(1).lower() not in VALID_NOTE_TYPES:
+                findings["type_invalido"].append(f"{f.name} (type={m.group(1) if m else '—'})")
+        links = _WIKILINK_RE.findall(text)
+        if not links and "related:" not in head:
+            findings["huerfanos"].append(f.name)
+        for target in links:
+            t = _norm(target)
+            if t and t not in known:
+                findings["wikilinks_rotos"].append(target.strip())
+
+    # 4. Name collisions active(notes) vs frozen layers
+    frozen_stems: dict[str, str] = {}
+    for layer in FROZEN_LAYERS:
+        d = KNOWLEDGE_BASE / layer
+        if d.exists():
+            for f in d.rglob("*.md"):
+                frozen_stems.setdefault(f.stem.lower(), f"{layer}/…/{f.name}")
+    for stem in note_stems:
+        if stem in frozen_stems:
+            findings["colisiones_capa"].append(f"notes/{stem} ⟷ {frozen_stems[stem]}")
+
+    # 5. Recent writes into frozen layers (policy violation, last 26h)
+    cutoff = time.time() - 26 * 3600
+    for layer in FROZEN_LAYERS:
+        d = KNOWLEDGE_BASE / layer
+        if d.exists():
+            for f in d.rglob("*.md"):
+                try:
+                    if f.stat().st_mtime > cutoff:
+                        findings["escritura_en_congelada"].append(str(f.relative_to(KNOWLEDGE_BASE)))
+                except Exception:
+                    pass
+
+    # 6. Index freshness
+    idx_line = "índice: estado desconocido"
+    try:
+        if INDEX_STATE.exists():
+            st = json.loads(INDEX_STATE.read_text(encoding="utf-8"))
+            last = (st.get("last_run") or "")[:10]
+            today = datetime.now().date().isoformat()
+            fresh = "✅ hoy" if last == today else f"⚠️ último: {last} (no es hoy)"
+            idx_line = f"índice: {fresh} · {st.get('status','?')} · {st.get('graph_stats', {})}"
+    except Exception:
+        pass
+
+    # Aggregate undefined-entity references by target → prioritized worklist
+    # (most-referenced first: what most deserves its own canonical note).
+    from collections import Counter
+    _wl = Counter(findings["wikilinks_rotos"])
+    findings["wikilinks_rotos"] = [f"[[{tgt}]] — {n}×" for tgt, n in _wl.most_common()]
+
+    # Legacy notes without frontmatter are grandfathered (§3): informational, not
+    # actionable — we do NOT auto-migrate stored content. Excluded from the total.
+    grandfathered = findings.pop("sin_frontmatter")
+    total = sum(len(v) for v in findings.values())
+    lines = [
+        "# Memory Health — conformidad con STANDARD.md",
+        "",
+        f"Notas en notes/: {len(note_files)} · hallazgos accionables: {total} · "
+        f"legacy sin frontmatter (grandfathered): {len(grandfathered)}",
+        idx_line,
+        "",
+    ]
+    labels = {
+        "type_invalido": "type inválido / fuera del enum §3.1",
+        "huerfanos": "Notas huérfanas (sin [[wikilinks]] ni related)",
+        "wikilinks_rotos": "Wikilinks a entidades no definidas (referenciadas sin nota propia)",
+        "colisiones_capa": "Colisiones de nombre activa⟷congelada",
+        "escritura_en_congelada": "Escrituras recientes en capa congelada (viola política)",
+    }
+    if total == 0:
+        lines.append("✅ Sin hallazgos accionables — la memoria está conforme al estándar.")
+    for key, label in labels.items():
+        items = findings[key]
+        if items:
+            lines.append(f"## {label} ({len(items)})")
+            lines += [f"- {x}" for x in items[:20]]
+            if len(items) > 20:
+                lines.append(f"- … +{len(items) - 20} más")
+            lines.append("")
+    return "\n".join(lines)
 
 
 # ─── Main ────────────────────────────────────────────────────────────────
