@@ -128,34 +128,118 @@ def _list_obsidian_notes(pattern: str | None = None) -> list[dict]:
     return notes
 
 
+# Vault nodes are relationship stubs (frontmatter + wikilinks). The prose lives
+# in the source file named by the `source_file:` frontmatter key. These helpers
+# bridge a node back to that canonical content so reads/searches see the body,
+# not just the connections. Source of truth stays the original file — nothing is
+# duplicated into the vault (which refresh_graph regenerates nightly).
+_SOURCE_FILE_RE = re.compile(r'^source_file:\s*["\']?(.+?)["\']?\s*$', re.MULTILINE)
+
+
+def _node_source_path(md_file: Path) -> Path | None:
+    """Resolve a vault node's `source_file:` frontmatter to a real file under the KB.
+
+    Returns None if there is no source_file, it can't be resolved, or it would
+    escape KNOWLEDGE_BASE (path-traversal guard)."""
+    try:
+        head = md_file.read_text(encoding="utf-8")[:800]
+    except Exception:
+        return None
+    m = _SOURCE_FILE_RE.search(head)
+    if not m:
+        return None
+    rel = m.group(1).strip().strip('"\'')
+    if not rel:
+        return None
+    cand = (KNOWLEDGE_BASE / rel).resolve()
+    try:
+        cand.relative_to(KNOWLEDGE_BASE)  # containment check
+    except ValueError:
+        return None
+    return cand if cand.exists() and cand.is_file() else None
+
+
+def _connections_block(stub: str) -> str:
+    """Extract just the `## Connections` section (+ tags) from a vault stub."""
+    out, capturing = [], False
+    for l in stub.split("\n"):
+        s = l.strip()
+        if s.startswith("## Connections"):
+            capturing = True
+        if capturing:
+            if s.startswith("## ") and "Connections" not in s:
+                break
+            out.append(l)
+    return "\n".join(out).strip()
+
+
 def _read_obsidian_note(name: str) -> str:
-    """Read a specific obsidian note by name."""
+    """Read a note by name, always preferring real content over the vault stub.
+
+    Priority: (1) curated notes/ (editorial layer — authoritative), (2) a vault
+    node with its `source_file:` content spliced in, (3) the vault stub alone."""
+    # 1) Curated source in notes/ (highest priority — the editorial layer)
+    if NOTES_DIR.exists():
+        candidate = NOTES_DIR / (name if name.endswith(".md") else f"{name}.md")
+        if candidate.exists() and candidate.is_file():
+            return f"[source: notes/{candidate.name}]\n\n" + candidate.read_text(encoding="utf-8")
+        for f in NOTES_DIR.rglob("*.md"):
+            if f.stem == name or f.stem.lower() == name.lower() or name.lower() in f.stem.lower():
+                return f"[source: {f.relative_to(KNOWLEDGE_BASE)}]\n\n" + f.read_text(encoding="utf-8")
+
+    # 2) Vault node — locate the stub, then splice in canonical source_file content
     md_file = OBSIDIAN_VAULT / f"{name}.md"
+    if not md_file.exists():
+        for f in OBSIDIAN_VAULT.glob("*.md"):
+            if name.lower() in f.stem.lower():
+                md_file = f
+                break
     if md_file.exists():
-        return md_file.read_text(encoding="utf-8")
-    # Fuzzy search
-    for f in OBSIDIAN_VAULT.glob("*.md"):
-        if name.lower() in f.stem.lower():
-            return f.read_text(encoding="utf-8")
-    return f"Note '{name}' not found in vault."
+        stub = md_file.read_text(encoding="utf-8")
+        src = _node_source_path(md_file)
+        if src:
+            body = src.read_text(encoding="utf-8")
+            conns = _connections_block(stub)
+            rel = src.relative_to(KNOWLEDGE_BASE)
+            tail = f"\n\n---\n### Graph connections (vault node: {md_file.stem})\n\n{conns}" if conns else ""
+            return f"[source: {rel}]\n\n{body}{tail}"
+        return f"[source: vault stub]\n\n{stub}"
+
+    return f"Note '{name}' not found in notes/ nor vault."
 
 
 def _search_obsidian(query: str) -> list[dict]:
-    """Full-text search across all obsidian notes."""
+    """Full-text search across vault nodes AND their resolved source content.
+
+    Each source file is searched once (deduped by path) so `_N` chunk/reference
+    nodes that share a source don't spam duplicate hits."""
+    q = query.lower()
     results = []
-    for md_file in OBSIDIAN_VAULT.glob("*.md"):
+    seen_sources: set[str] = set()
+    for md_file in sorted(OBSIDIAN_VAULT.glob("*.md")):
         if md_file.name.startswith("_COMMUNITY_"):
             continue
         try:
-            content = md_file.read_text(encoding="utf-8")
+            stub = md_file.read_text(encoding="utf-8")
         except Exception:
             continue
-        if query.lower() in content.lower():
-            # Find the matching lines
-            lines = content.split("\n")
-            matches = [l.strip() for l in lines if query.lower() in l.lower()]
+        text = stub
+        src_label = None
+        src = _node_source_path(md_file)
+        if src:
+            key = str(src)
+            if key not in seen_sources:  # first node to carry this source wins
+                seen_sources.add(key)
+                try:
+                    text = stub + "\n" + src.read_text(encoding="utf-8")
+                    src_label = str(src.relative_to(KNOWLEDGE_BASE))
+                except Exception:
+                    pass
+        if q in text.lower():
+            matches = [l.strip() for l in text.split("\n") if q in l.lower()]
             results.append({
                 "name": md_file.stem,
+                "source": src_label,
                 "match_count": len(matches),
                 "snippets": matches[:5],
             })
@@ -358,6 +442,18 @@ CORRECT / DELETE:
     Files move to `.trash/` (reversible). Never edits the changelog history — the
     delete event is a new entry. Confirm intent with the user before calling.
 
+HOW GRAPHIFY REPRESENTS THE DATA (avoids false "duplicate" alarms):
+  - Each source document becomes ONE `Name.md` node (its canonical representation).
+    Internal headings and every `[[wikilink]]` mention become chunk/reference nodes
+    with a `_N` suffix (e.g. `Cristóbal Jofré_1.md`). These are NOT duplicates —
+    they encode structure and cross-references. Treat all `_N` variants as ONE entity;
+    use `explain_node("Name")` or `unified_search` to merge views.
+  - `read_note` and `search_obsidian_vault` now splice in the node's `source_file:`
+    content automatically — you get the real body, not just the wikilink stub.
+  - The `notes/` folder is the CURATED / EDITORIAL layer; when a canonical note
+    exists there it OVERRIDES older auto-generated content. The "Memoria Maestra "
+    note (in notes/) is the top-level golden rule for the personal profile.
+
 RULES:
   - Do NOT call `refresh_graph()` on every turn — it takes 30-120s.
   - File names are basename-only; path traversal is blocked. Never pass absolute paths or `..`.
@@ -517,7 +613,8 @@ def search_obsidian_vault(query: str) -> str:
     
     lines = [f"# Search results for '{query}' ({len(results)} matches)", ""]
     for r in results[:10]:
-        lines.append(f"## {r['name']} ({r['match_count']} matches)")
+        src = f" — source: `{r['source']}`" if r.get("source") else ""
+        lines.append(f"## {r['name']} ({r['match_count']} matches){src}")
         for s in r['snippets'][:3]:
             lines.append(f"  - {s[:200]}")
         lines.append("")
