@@ -413,6 +413,20 @@ duplicating. Preserve the WHY, not just the WHAT. Connect everything with
 silently overwrite a conflicting fact — leave it for the nightly Ciclo de Sueño
 to raise with Cristóbal.
 
+LAYER MODEL (dónde vive cada cosa — mantén el orden):
+  · notes/    → la ÚNICA nota canónica por entidad/concepto durable (person, company,
+                project, rock, process…). Editable, fuente de verdad. create_note.
+  · memory/   → hechos/decisiones/aprendizajes fechados (YYYY-MM-DD.md). append_memory.
+  · charlas/  → material para charlas. add_charla.
+  · minionvault-active/, markdown/, raw/, transcripts/, prompts/ → ARCHIVO congelado
+                (se indexa, solo lectura, historia; NO se escribe nada nuevo ahí).
+  · minionvault-active/_cold/ → entidades ya promovidas a notes/: trackeadas en git pero
+                FUERA del grafo (.graphifyignore). Nunca cuenta como colisión con notes/.
+  · graphify-out/ → DERIVADO (grafo + vault). Nunca editar a mano; refresh_graph lo regenera.
+REGLA DE ORO: una entidad = una nota canónica en notes/. Para variantes de nombre usa
+`aliases`, NO notas nuevas. Para promover una entidad congelada a notes/, ver STANDARD.md
+§1 (create_note → git mv original a _cold/ → refresh_graph).
+
 Every write is logged with a TZ-aware timestamp in `memory/changelog.jsonl` — the
 timeline() tool reads that to answer historical questions. The graph auto-reindexes
 each night (Ciclo de Sueño, Chile time); index_status() reports the last run.
@@ -1325,14 +1339,11 @@ _TYPE_RE = re.compile(r"^type:\s*([A-Za-z0-9_-]+)", re.MULTILINE)
 _WIKILINK_RE = re.compile(r"\[\[([^\]|#]+)")
 
 
-@mcp.tool()
-def memory_health() -> str:
-    """Audit the memory system against memory/STANDARD.md (read-only, no changes).
-
-    Same checks the nightly Ciclo de Sueño runs, available on demand: notes/ missing
-    frontmatter or a valid `type`, orphan notes (no [[wikilinks]]/related), broken
-    wikilinks, name collisions between active and frozen layers, recent writes into
-    frozen layers, and graph-index freshness. Reports findings; fixes nothing."""
+def _audit_memory() -> dict:
+    """Core audit against memory/STANDARD.md (read-only). Returns a structured
+    result so both the memory_health tool AND the nightly health snapshot use ONE
+    implementation — no drift between what the tool reports and what the cron
+    records. Callers format the report or serialize the counts as needed."""
     findings: dict[str, list[str]] = {
         "sin_frontmatter": [], "type_invalido": [], "huerfanos": [],
         "wikilinks_rotos": [], "colisiones_capa": [], "escritura_en_congelada": [],
@@ -1445,12 +1456,32 @@ def memory_health() -> str:
     # actionable — we do NOT auto-migrate stored content. Excluded from the total.
     grandfathered = findings.pop("sin_frontmatter")
     total = sum(len(v) for v in findings.values())
+    return {
+        "notes_count": len(note_files),
+        "findings": findings,
+        "grandfathered": grandfathered,
+        "total": total,
+        "index_line": idx_line,
+        "counts": {k: len(v) for k, v in findings.items()},
+    }
+
+
+@mcp.tool()
+def memory_health() -> str:
+    """Audit the memory system against memory/STANDARD.md (read-only, no changes).
+
+    Same checks the nightly Ciclo de Sueño runs, available on demand: notes/ missing
+    frontmatter or a valid `type`, orphan notes (no [[wikilinks]]/related), broken
+    wikilinks, name collisions between active and frozen layers, recent writes into
+    frozen layers, and graph-index freshness. Reports findings; fixes nothing."""
+    r = _audit_memory()
+    findings, total, grandfathered = r["findings"], r["total"], r["grandfathered"]
     lines = [
         "# Memory Health — conformidad con STANDARD.md",
         "",
-        f"Notas en notes/: {len(note_files)} · hallazgos accionables: {total} · "
+        f"Notas en notes/: {r['notes_count']} · hallazgos accionables: {total} · "
         f"legacy sin frontmatter (grandfathered): {len(grandfathered)}",
-        idx_line,
+        r["index_line"],
         "",
     ]
     labels = {
@@ -1487,7 +1518,22 @@ def main():
     parser.add_argument("--transport", default="streamable-http",
                         choices=["streamable-http", "stdio"],
                         help="Transport mode (default: streamable-http for multi-client)")
+    parser.add_argument("--audit", action="store_true",
+                        help="Run the memory_health audit, print a one-line JSON summary, "
+                             "and exit. Used by the nightly health snapshot — no server starts.")
     args = parser.parse_args()
+
+    if args.audit:
+        r = _audit_memory()
+        now = datetime.now().astimezone().isoformat(timespec="seconds")
+        print(json.dumps({
+            "timestamp": now,
+            "notes": r["notes_count"],
+            "actionable": r["total"],
+            "grandfathered": len(r["grandfathered"]),
+            "counts": r["counts"],
+        }, ensure_ascii=False))
+        return
 
     # Update port/host before running (CLI args override env)
     mcp.settings.host = args.host

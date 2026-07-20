@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+# post-commit — best-effort, non-blocking push to origin.
+#
+# Installed into a knowledge-base repo's .git/hooks/post-commit by
+#   bash scripts/memory-mcp.sh install-autopush [repo-dir]
+#
+# Why: the nightly reindex commits + pushes once a day. Between runs, a commit
+# made by hand (or by an agent) sits only on local disk — a disk failure in that
+# window loses it. This hook closes that gap by pushing every commit.
+#
+# It is deliberately safe:
+#   • runs the push in the background → never blocks or slows down `git commit`
+#   • swallows all output/errors → a failed push (offline, auth, diverged) never
+#     fails the commit; the next nightly push catches up
+#   • logs to /tmp so you can see what happened
+#
+# Opt out per-invocation with:  MEMORY_GIT_AUTOPUSH=0 git commit ...
+[ "${MEMORY_GIT_AUTOPUSH:-1}" = "0" ] && exit 0
+
+branch=$(git symbolic-ref --short HEAD 2>/dev/null || echo main)
+git remote get-url origin >/dev/null 2>&1 || exit 0
+( git push origin "$branch" >>/tmp/memory-mcp-autopush.log 2>&1 & ) >/dev/null 2>&1
+exit 0

@@ -1,0 +1,52 @@
+# memory-mcp.service — systemd unit template for the Memory MCP server.
+#
+# This is the "self-healing" path: systemd restarts the server if it crashes
+# (Restart=always) and starts it again after a reboot. Without it, the server
+# runs as a bare nohup process with no supervision — one crash or reboot and
+# your memory is silently unavailable until you restart it by hand.
+#
+# ── Portable install (no root; survives reboot via linger) ──────────────────
+#   bash scripts/memory-mcp.sh install-service
+# …which is equivalent to:
+#   mkdir -p ~/.config/systemd/user
+#   cp config/memory-mcp.service ~/.config/systemd/user/memory-mcp.service
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now memory-mcp
+#   loginctl enable-linger "$USER"   # start at boot without an active login
+#
+# Manage it:
+#   systemctl --user status memory-mcp
+#   systemctl --user restart memory-mcp
+#   journalctl --user -u memory-mcp -f       # live logs
+#
+# ── System-wide install (needs root) ───────────────────────────────────────
+#   sudo cp config/memory-mcp.service /etc/systemd/system/memory-mcp.service
+#   # then set User=<you> and replace every %h with an absolute path
+#   sudo systemctl daemon-reload && sudo systemctl enable --now memory-mcp
+#
+# The ExecStart calls `memory-mcp.sh run`, which reads the same env-file the
+# nightly cron uses (single source of truth), activates the venv, and execs the
+# server in the foreground so systemd can supervise it directly.
+
+[Unit]
+Description=Memory MCP server (knowledge graph + vault + timeline)
+Documentation=https://github.com/cjofref/mnemos
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# All configuration lives here — host, port, KB dir, venv, graphify, lock file.
+# Keep it in sync with what the nightly cron reads so the two never drift.
+EnvironmentFile=%h/.config/memory-mcp/memory-mcp.env
+ExecStart=/usr/bin/env bash %h/memory-mcp/scripts/memory-mcp.sh run
+Restart=always
+RestartSec=3
+# A reindex can spawn graphify subprocesses; give them time to exit cleanly.
+TimeoutStopSec=20
+KillMode=mixed
+# Light hardening (safe defaults; loosen if your KB lives outside $HOME).
+NoNewPrivileges=true
+
+[Install]
+WantedBy=default.target

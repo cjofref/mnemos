@@ -6,7 +6,7 @@ knowledge graph, an Obsidian vault, per-day memory files, per-session checkpoint
 a full-text changelog with TZ-aware timestamps, and a nightly reindex + backup
 cron.
 
-**Status:** early — v0.1.0. API stable enough to depend on, but expect additions.
+**Status:** early — v0.2.0. API stable enough to depend on, but expect additions.
 
 ---
 
@@ -19,8 +19,12 @@ cron.
 - **A changelog + timeline** so you can ask "what did I capture on 2026-07-01?"
   and get an answer in one call.
 - **A nightly reindex** script (`nightly-reindex.sh`) that runs graphify, updates
-  the graph + Obsidian vault, commits, and (if configured) pushes to GitHub as
-  a free off-machine backup.
+  the graph + Obsidian vault, commits, pushes to GitHub as a free off-machine
+  backup, and records a health snapshot for trend tracking.
+- **Self-healing runtime** — a systemd unit (`install-service`) restarts the
+  server on crash and after reboot; a `post-commit` hook (`install-autopush`)
+  pushes every commit off-machine; `restore-check.sh` proves the backup actually
+  restores.
 - **Autoresearch loop** hooks (`record_mcs`) inspired by Karpathy's framing —
   the system can measure its own coherence and adjust.
 
@@ -29,10 +33,11 @@ cron.
 ## Quick install
 
 ```bash
-git clone https://github.com/YOU/memory-mcp.git ~/memory-mcp
+git clone https://github.com/cjofref/mnemos.git ~/memory-mcp
 bash ~/memory-mcp/scripts/install.sh
 # edit ~/.config/memory-mcp/memory-mcp.env — set MEMORY_KB_DIR at minimum
-bash ~/memory-mcp/scripts/memory-mcp.sh start
+bash ~/memory-mcp/scripts/memory-mcp.sh install-service   # supervised (recommended)
+# or, unsupervised: bash ~/memory-mcp/scripts/memory-mcp.sh start
 ```
 
 See [docs/QUICKSTART.md](docs/QUICKSTART.md) for the full walk-through, and
@@ -65,10 +70,14 @@ memory-mcp/
 ├── scripts/
 │   ├── install.sh         ← one-shot bootstrap (venv + deps + config)
 │   ├── update.sh          ← git pull + restart + smoke test
-│   ├── memory-mcp.sh      ← control (start / stop / status / logs)
-│   └── nightly-reindex.sh ← cron script (reindex + git commit + push)
+│   ├── memory-mcp.sh      ← control (run/start/stop/restart/status/logs +
+│   │                         install-service / install-autopush)
+│   ├── nightly-reindex.sh ← cron script (reindex + commit + push + health snapshot)
+│   └── restore-check.sh   ← non-destructive disaster-recovery drill
 ├── config/
 │   ├── memory-mcp.env.example
+│   ├── memory-mcp.service ← systemd unit (crash + reboot recovery)
+│   ├── git-post-commit.hook ← per-commit off-machine backup
 │   └── logrotate.conf.example
 ├── skills/
 │   └── hermes-memory-mcp/

@@ -45,6 +45,13 @@ LOG_KEEP=4
 GIT_AUTOCOMMIT="${MEMORY_GIT_AUTOCOMMIT:-1}"
 GIT_AUTHOR="${MEMORY_GIT_AUTHOR:-memory-mcp <memory-mcp@localhost>}"
 
+# Resolve the server module through any symlink so the health snapshot finds it
+# even when this script is invoked via a symlinked path (e.g. the live cron).
+SELF="$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null || echo "${BASH_SOURCE[0]}")"
+SELF_DIR="$(cd "$(dirname "$SELF")" && pwd)"
+SERVER_PY="${MEMORY_MCP_SERVER_PY:-$SELF_DIR/../src/memory_mcp/server.py}"
+HEALTH_HISTORY="$MEMORY_KB_DIR/memory/health-history.jsonl"
+
 # -- Log rotation ------------------------------------------------------------
 if [ -f "$LOG" ]; then
     SIZE=$(stat -c %s "$LOG" 2>/dev/null || stat -f %z "$LOG" 2>/dev/null || echo 0)
@@ -192,6 +199,39 @@ if [ "$STATUS" = "ok" ] && [ "$GIT_AUTOCOMMIT" = "1" ]; then
         else
             echo "$(date -Iseconds) git push: no 'origin' remote — skipping" >> "$LOG"
         fi
+    fi
+fi
+
+# -- Health snapshot (trend tracking + regression alert) ---------------------
+# Reuses the server's own audit (_audit_memory via `--audit`) so what the cron
+# records never drifts from what the memory_health tool reports. Appends one JSON
+# line per night to memory/health-history.jsonl and logs an alert if structural
+# problems appear (collisions, frozen-layer writes, invalid types) or broken
+# wikilinks regress vs the previous snapshot.
+if [ "$STATUS" = "ok" ] && [ -f "$SERVER_PY" ]; then
+    SNAP=$(MEMORY_KB_DIR="$MEMORY_KB_DIR" python3 "$SERVER_PY" --audit 2>/dev/null || echo "")
+    if [ -n "$SNAP" ]; then
+        echo "$SNAP" >> "$HEALTH_HISTORY"
+        python3 - "$HEALTH_HISTORY" >> "$LOG" 2>&1 <<'PY'
+import json, sys
+lines = [l for l in open(sys.argv[1]) if l.strip()]
+cur = json.loads(lines[-1])
+prev = json.loads(lines[-2]) if len(lines) >= 2 else None
+c = cur.get("counts", {})
+alerts = []
+if c.get("colisiones_capa", 0) > 0:
+    alerts.append(f"{c['colisiones_capa']} colisiones activa/congelada")
+if c.get("escritura_en_congelada", 0) > 0:
+    alerts.append(f"{c['escritura_en_congelada']} escrituras en capa congelada")
+if c.get("type_invalido", 0) > 0:
+    alerts.append(f"{c['type_invalido']} notas con type inválido")
+if prev and c.get("wikilinks_rotos", 0) > prev.get("counts", {}).get("wikilinks_rotos", 0):
+    alerts.append(f"wikilinks rotos subieron {prev['counts']['wikilinks_rotos']}→{c['wikilinks_rotos']}")
+if alerts:
+    print("HEALTH ALERT: " + "; ".join(alerts))
+else:
+    print(f"health ok: {cur.get('actionable')} hallazgos accionables, sin regresiones")
+PY
     fi
 fi
 

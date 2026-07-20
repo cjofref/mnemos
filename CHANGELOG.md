@@ -3,6 +3,43 @@
 All notable changes to memory-mcp are documented here. Format loosely follows
 [Keep a Changelog](https://keepachangelog.com/), versioning follows semver.
 
+## [0.2.0] — 2026-07-20
+
+Reliability / "self-healing" release. The 0.1.0 server was durable on the data
+side (nightly reindex + git backup) but the *process* was a single point of
+failure: a bare nohup with no supervision, no auto-restart, and no recovery
+after a reboot. This release closes that gap and hardens the backup path.
+
+### Added
+
+- **systemd supervision** (`config/memory-mcp.service` + `memory-mcp.sh
+  install-service`): `Restart=always` recovers from crashes; user-unit + linger
+  recovers after reboot. New `run` subcommand execs the server in the foreground
+  for systemd to own; `restart` is now systemd-aware.
+- **Per-commit off-machine backup** (`config/git-post-commit.hook` +
+  `memory-mcp.sh install-autopush`): pushes every commit in the background, so
+  nothing sits un-backed-up in the window between nightly runs. Non-blocking and
+  failure-tolerant. Gated by `MEMORY_GIT_AUTOPUSH`.
+- **Restore drill** (`scripts/restore-check.sh`): non-destructive — clones the
+  remote to a temp dir, verifies the source-of-truth layers, and rebuilds the
+  graph from scratch to prove the backup actually restores.
+- **Health trend tracking**: the nightly appends a `_audit_memory()` snapshot to
+  `memory/health-history.jsonl` and logs an alert when structural problems appear
+  (collisions, frozen-layer writes, invalid types) or broken wikilinks regress.
+- **`server.py --audit`**: one-line JSON health summary; no server started. The
+  audit core was refactored into `_audit_memory()` so the tool and the cron share
+  one implementation (no drift).
+
+### Changed
+
+- `LAYER MODEL` + "one canonical note per entity" rule documented in the server's
+  MCP instructions docstring.
+- `memory-mcp.env.example`: added `MEMORY_GIT_AUTOPUSH`; `MEMORY_INDEX_LOCK`
+  default corrected to `/tmp/memory_mcp_index.lock` to match the server default
+  so the live server and the nightly cron coordinate on the same lock.
+- `install.sh` next-steps now walk through supervision, autopush, and the drill.
+- README repo URL updated to `cjofref/mnemos`.
+
 ## [0.1.0] — 2026-07-16
 
 Initial extraction from a working personal deployment.

@@ -19,10 +19,11 @@ bash ~/memory-mcp/scripts/install.sh
 # freshly-cloned knowledge-base.
 $EDITOR ~/.config/memory-mcp/memory-mcp.env
 
-# 3. Start the server
-bash ~/memory-mcp/scripts/memory-mcp.sh start
+# 3. Start the server — supervised, so it survives the next crash/reboot too
+bash ~/memory-mcp/scripts/memory-mcp.sh install-service
 
-# 4. (optional) Re-add the cron
+# 4. Re-arm off-machine backup: every commit + the nightly cron
+bash ~/memory-mcp/scripts/memory-mcp.sh install-autopush
 crontab -e
 # Paste:
 #   TZ=America/Santiago
@@ -30,14 +31,28 @@ crontab -e
 ```
 
 That's it. The full memory (files, graph, vault, changelog, MCS samples, session
-checkpoints) is restored to the state of the last successful nightly push.
+checkpoints) is restored to the state of the last successful nightly/commit push.
+
+## Prove it BEFORE you need it — the restore drill
+
+A backup you have never restored is a hope, not a backup. Run this periodically
+(it clones the remote into a temp dir, checks the source-of-truth layers, and
+rebuilds the graph from scratch — it touches nothing live):
+
+```bash
+bash ~/memory-mcp/scripts/restore-check.sh
+# ✅ RESTORE DRILL PASSED — the memory can be recovered from <remote>
+```
+
+If it prints ❌, your backup is not trustworthy yet — fix the flagged item
+(no remote, missing layer, unreadable graph) before you rely on it.
 
 ## Recovery from a partial failure
 
 ### The MCP server won't start
 
 ```bash
-bash ~/memory-mcp/scripts/memory-mcp.sh logs   # last 50 lines
+bash ~/memory-mcp/scripts/memory-mcp.sh logs   # last 50 lines (journal if supervised)
 tail -f /tmp/memory-mcp.log
 ```
 
@@ -47,6 +62,27 @@ Common causes:
   the config to your venv's `activate` path.
 - Corrupt `graph.json` → move it aside (`mv graph.json graph.json.bad`), the
   server still starts. Then call `refresh_graph()` to rebuild.
+
+### The supervised service keeps restarting (crash loop)
+
+```bash
+systemctl --user status memory-mcp
+journalctl --user -u memory-mcp -n 80 --no-pager
+```
+
+`Restart=always` will keep relaunching a server that dies on startup (e.g. a bad
+config value), so a crash loop shows as rapid restarts. Fix the root cause in the
+config, then `systemctl --user restart memory-mcp`. To stop the loop while you
+debug: `systemctl --user stop memory-mcp`.
+
+### It didn't come back after a reboot
+
+The user service only starts at boot if **linger** is enabled:
+
+```bash
+loginctl show-user "$USER" | grep Linger    # want Linger=yes
+sudo loginctl enable-linger "$USER"          # if it was no
+```
 
 ### The nightly cron never runs
 
