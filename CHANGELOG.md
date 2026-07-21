@@ -3,6 +3,26 @@
 All notable changes to memory-mcp are documented here. Format loosely follows
 [Keep a Changelog](https://keepachangelog.com/), versioning follows semver.
 
+## [0.2.1] — 2026-07-21
+
+Cross-agent visibility fix. A note written by one client (e.g. Hermes) via
+`create_note` was readable by exact name (`read_note`) instantly, but was NOT
+discoverable through `unified_search` / `search_obsidian_vault` / `list_notes`
+until the nightly reindex regenerated the vault — up to ~24h of invisibility for
+any agent that searches instead of knowing the exact note name. `memory/` and
+`charlas/` never had this gap because they are raw-scanned; `notes/` was not.
+
+### Fixed
+
+- **`_search_obsidian`** now scans `notes/` directly for files not yet reflected
+  in the regenerated vault (deduped against resolved `source_file` paths, so no
+  duplicate hits). Fixes both `unified_search` and `search_obsidian_vault`.
+- **`_list_obsidian_notes`** now merges in fresh `notes/` files (deduped by
+  stem), so `list_notes` enumerates them pre-reindex too.
+- Net effect: a `create_note` from any client is searchable/listable by every
+  other client the instant the call returns — no reindex wait. Timestamps were
+  already solid (every write stamps a TZ-aware `_iso_now()` in the changelog).
+
 ## [0.2.0] — 2026-07-20
 
 Reliability / "self-healing" release. The 0.1.0 server was durable on the data

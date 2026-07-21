@@ -110,8 +110,13 @@ def _load_labels() -> dict:
 
 
 def _list_obsidian_notes(pattern: str | None = None) -> list[dict]:
-    """List obsidian vault notes, optionally filtered."""
+    """List obsidian vault notes, optionally filtered.
+
+    Includes freshly written notes/ files the nightly reindex hasn't folded into
+    the regenerated vault yet (deduped by stem), so a note is enumerable by any
+    agent the instant create_note returns — consistent with search visibility."""
     notes = []
+    seen_names: set[str] = set()
     for md_file in sorted(OBSIDIAN_VAULT.glob("*.md")):
         if md_file.name.startswith("_COMMUNITY_"):
             continue
@@ -119,12 +124,30 @@ def _list_obsidian_notes(pattern: str | None = None) -> list[dict]:
         if pattern and pattern.lower() not in name.lower():
             continue
         stat = md_file.stat()
+        seen_names.add(name.lower())
         notes.append({
             "name": name,
             "path": str(md_file),
             "size_kb": round(stat.st_size / 1024, 1),
             "modified": datetime.fromtimestamp(stat.st_mtime).isoformat(),
         })
+
+    # Fresh notes/ not yet reflected in the regenerated vault (pre-reindex).
+    if NOTES_DIR.exists():
+        for note_file in sorted(NOTES_DIR.rglob("*.md")):
+            name = note_file.stem
+            if name.lower() in seen_names:
+                continue
+            if pattern and pattern.lower() not in name.lower():
+                continue
+            seen_names.add(name.lower())
+            stat = note_file.stat()
+            notes.append({
+                "name": name,
+                "path": str(note_file),
+                "size_kb": round(stat.st_size / 1024, 1),
+                "modified": datetime.fromtimestamp(stat.st_mtime).isoformat(),
+            })
     return notes
 
 
@@ -212,7 +235,13 @@ def _search_obsidian(query: str) -> list[dict]:
     """Full-text search across vault nodes AND their resolved source content.
 
     Each source file is searched once (deduped by path) so `_N` chunk/reference
-    nodes that share a source don't spam duplicate hits."""
+    nodes that share a source don't spam duplicate hits.
+
+    Freshly written notes/ files that the nightly reindex hasn't folded into the
+    regenerated vault yet are scanned directly (see the second loop). That makes a
+    note discoverable by ANY agent the instant create_note returns — without
+    waiting for the Ciclo de Sueño — so notes/ behaves like memory/ and charlas/,
+    which are already raw-scanned for discovery."""
     q = query.lower()
     results = []
     seen_sources: set[str] = set()
@@ -243,6 +272,31 @@ def _search_obsidian(query: str) -> list[dict]:
                 "match_count": len(matches),
                 "snippets": matches[:5],
             })
+
+    # Pre-reindex visibility: scan notes/ (editorial source of truth) directly.
+    # A note already reflected by a vault stub was captured above via its
+    # source_file and is in seen_sources, so we skip it — no duplicate hits.
+    # A note the nightly reindex hasn't seen yet has no stub, so it only surfaces
+    # here. Worst case on a dedup miss is a harmless duplicate hit, never a miss.
+    if NOTES_DIR.exists():
+        for note_file in sorted(NOTES_DIR.rglob("*.md")):
+            key = str(note_file.resolve())
+            if key in seen_sources:
+                continue
+            seen_sources.add(key)
+            try:
+                text = note_file.read_text(encoding="utf-8")
+            except Exception:
+                continue
+            if q in text.lower():
+                matches = [l.strip() for l in text.split("\n") if q in l.lower()]
+                results.append({
+                    "name": note_file.stem,
+                    "source": str(note_file.relative_to(KNOWLEDGE_BASE)),
+                    "match_count": len(matches),
+                    "snippets": matches[:5],
+                })
+
     return sorted(results, key=lambda r: r["match_count"], reverse=True)
 
 
