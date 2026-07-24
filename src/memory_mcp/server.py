@@ -45,6 +45,7 @@ MEMORY_DIR     = _envpath("MEMORY_DIR",            KNOWLEDGE_BASE / "memory")
 CHARLAS_DIR    = _envpath("MEMORY_CHARLAS_DIR",    KNOWLEDGE_BASE / "charlas")
 NOTES_DIR      = _envpath("MEMORY_NOTES_DIR",      KNOWLEDGE_BASE / "notes")
 SESSIONS_DIR   = _envpath("MEMORY_SESSIONS_DIR",   MEMORY_DIR / "sessions")
+DOMAINS_YML    = _envpath("MEMORY_DOMAINS_YML",     MEMORY_DIR / "domains.yml")
 TRASH_DIR      = _envpath("MEMORY_TRASH_DIR",      KNOWLEDGE_BASE / ".trash")
 MCS_LOG        = _envpath("MEMORY_MCS_LOG",        MEMORY_DIR / "mcs-log.jsonl")
 CHANGELOG      = _envpath("MEMORY_CHANGELOG",      MEMORY_DIR / "changelog.jsonl")
@@ -869,7 +870,65 @@ VALID_NOTE_TYPES = {
     "rock", "issue", "todo", "scorecard", "milestone", "l10", "process", "kpi",
     # temporal / records
     "event", "meeting", "session", "dream",
+    # attachments (Memory Command Center) — a stored file, node in the graph
+    "document",
 }
+
+
+# ─── Domain / sensitivity registry (Memory Command Center backbone) ──────
+#
+# Domains are DATA, not code: the registry lives in memory/domains.yml so it can be
+# extended without touching the server. The loader is defensive — if the file or
+# pyyaml is missing it falls back to the built-in default, so the server never
+# fails to start over metadata config. See notes/Memory Command Center.md.
+
+_DEFAULT_DOMAINS = {
+    "laboral":  {"label": "Laboral",  "default_sensitivity": "interno", "parent": None, "color": "#4C9AFF"},
+    "familiar": {"label": "Familiar", "default_sensitivity": "privado", "parent": None, "color": "#B692F6"},
+    "personal": {"label": "Personal", "default_sensitivity": "privado", "parent": None, "color": "#E3B341"},
+    "sistema":  {"label": "Sistema",  "default_sensitivity": "interno", "parent": None, "color": "#8899A6"},
+}
+_DEFAULT_SENSITIVITY = ["publico", "interno", "privado", "restringido"]
+
+# Sentinel domain for un-classified memories (not in the registry). Treated as the
+# most conservative sensitivity until reviewed in the Review Inbox.
+UNCLASSIFIED = "unclassified"
+
+
+def _load_domain_registry() -> dict:
+    """Read memory/domains.yml → {'domains': {...}, 'sensitivity_levels': [...]}.
+    Defensive: falls back to built-in defaults if the file/parser is unavailable."""
+    domains = dict(_DEFAULT_DOMAINS)
+    levels = list(_DEFAULT_SENSITIVITY)
+    try:
+        import yaml  # lazy — never block startup on this
+        if DOMAINS_YML.exists():
+            data = yaml.safe_load(DOMAINS_YML.read_text(encoding="utf-8")) or {}
+            if isinstance(data.get("domains"), dict) and data["domains"]:
+                domains = data["domains"]
+            if isinstance(data.get("sensitivity_levels"), list) and data["sensitivity_levels"]:
+                levels = [str(x).strip().lower() for x in data["sensitivity_levels"]]
+    except Exception:
+        pass  # keep defaults — metadata config must never break the server
+    return {"domains": domains, "sensitivity_levels": levels}
+
+
+def _valid_domains() -> set:
+    """Registry domains + the `unclassified` sentinel."""
+    return set(_load_domain_registry()["domains"].keys()) | {UNCLASSIFIED}
+
+
+def _sensitivity_levels() -> list:
+    return _load_domain_registry()["sensitivity_levels"]
+
+
+def _default_sensitivity_for(domain: str) -> str:
+    """Fail-safe default: registry value for the domain, else 'privado' (never public)."""
+    reg = _load_domain_registry()
+    entry = reg["domains"].get((domain or "").strip().lower())
+    if entry and entry.get("default_sensitivity"):
+        return str(entry["default_sensitivity"]).strip().lower()
+    return "privado"
 
 
 def _yaml_list(value: str) -> str:
@@ -879,16 +938,24 @@ def _yaml_list(value: str) -> str:
 
 
 def _build_note_frontmatter(name: str, type_: str, status: str,
-                            tags: str, aliases: str, source: str, related: str) -> str:
+                            tags: str, aliases: str, source: str, related: str,
+                            domain: str = "", sensitivity: str = "") -> str:
     """Synthesize STANDARD-compliant YAML frontmatter. Never rejects — coerces
-    empties to sensible defaults so a note always ends up traceable."""
+    empties to sensible defaults so a note always ends up traceable.
+
+    Memory Command Center backbone: `domain` defaults to `unclassified` (→ Review
+    Inbox) and `sensitivity` defaults fail-safe from the domain (never public)."""
     t = (type_ or "concept").strip().lower()  # default: concept (never blank)
     st = (status or "active").strip().lower()
+    dom = (domain or UNCLASSIFIED).strip().lower()
+    sens = (sensitivity or _default_sensitivity_for(dom)).strip().lower()
     lines = [
         "---",
         f"type: {t}",
         f"status: {st}",
         f"date: {datetime.now().date().isoformat()}",
+        f"domain: {dom}",
+        f"sensitivity: {sens}",
         f"aliases: {_yaml_list(aliases)}",
         f"tags: {_yaml_list(tags)}",
         f"source: {(source or 'manual').strip()}",
@@ -901,7 +968,8 @@ def _build_note_frontmatter(name: str, type_: str, status: str,
 @mcp.tool()
 def create_note(name: str, content: str, type: str = "", status: str = "active",
                 tags: str = "", aliases: str = "", source: str = "",
-                related: str = "", overwrite: bool = False) -> str:
+                related: str = "", domain: str = "", sensitivity: str = "",
+                overwrite: bool = False) -> str:
     """Create a STANDARD-compliant source note in knowledge-base/notes/.
 
     Follows memory/STANDARD.md: emits YAML frontmatter for traceability, so any
@@ -925,6 +993,10 @@ def create_note(name: str, content: str, type: str = "", status: str = "active",
         source: Provenance — where it came from (chat:claude-code, a frozen-layer
                 path, 'manual', 'sleep-cycle'). Default 'manual'.
         related: Comma-separated related entities (also reflect as [[wikilinks]]).
+        domain: Memory Command Center domain (partición dura). One of memory/domains.yml
+                (laboral/familiar/personal/sistema…). Blank → 'unclassified' (→ Review Inbox).
+        sensitivity: publico|interno|privado|restringido. Blank → fail-safe default from
+                the domain (never public).
         overwrite: If True, replace an existing note. Default False.
     """
     if not name or not name.strip():
@@ -944,7 +1016,8 @@ def create_note(name: str, content: str, type: str = "", status: str = "active",
         # Caller supplied its own frontmatter — respect it verbatim.
         body = body_in + "\n"
     else:
-        fm = _build_note_frontmatter(name, type, status, tags, aliases, source, related)
+        fm = _build_note_frontmatter(name, type, status, tags, aliases, source,
+                                     related, domain, sensitivity)
         body = f"{fm}\n\n# {path.stem}\n\n> Fuente de verdad para esta entidad.\n\n{body_in}\n"
     path.write_text(body, encoding="utf-8")
 
@@ -955,6 +1028,12 @@ def create_note(name: str, content: str, type: str = "", status: str = "active",
         notes_advice.append(f"⚠️ type '{t}' is not in the STANDARD enum (§3.1)")
     if "[[" not in body and not (related or "").strip():
         notes_advice.append("⚠️ no [[wikilinks]] nor related — this note is an orphan (not traceable)")
+    dom = (domain or "").strip().lower()
+    if dom and dom not in _valid_domains():
+        notes_advice.append(f"⚠️ domain '{dom}' is not in memory/domains.yml — add it there or fix the value")
+    sens = (sensitivity or "").strip().lower()
+    if sens and sens not in _sensitivity_levels():
+        notes_advice.append(f"⚠️ sensitivity '{sens}' is not a valid level {_sensitivity_levels()}")
 
     _append_changelog(
         "create_note",
@@ -968,6 +1047,163 @@ def create_note(name: str, content: str, type: str = "", status: str = "active",
     if notes_advice:
         msg += "\n" + "\n".join(notes_advice)
     return msg
+
+
+# ─── H3: reclasificación de notas existentes (Memory Command Center) ───────
+#
+# Editan el frontmatter de la nota FUENTE en notes/ (capa canónica), preservando
+# el cuerpo y el resto de campos. Si la nota no tiene frontmatter (legacy), lo
+# sintetiza. Validan domain/sensitivity contra el registro. Loguean al changelog.
+# El cambio se refleja en el grafo tras refresh_graph()/reindex nocturno.
+
+def _find_source_note(name: str) -> Path | None:
+    """Ubica la nota fuente en notes/: exacta, luego stem case-insensitive, luego substring."""
+    if not name or not name.strip():
+        return None
+    p = _resolve_under(NOTES_DIR, name)
+    if p and p.exists():
+        return p
+    if not NOTES_DIR.exists():
+        return None
+    nl = name.lower()
+    if nl.endswith(".md"):
+        nl = nl[:-3]
+    files = list(NOTES_DIR.rglob("*.md"))
+    for f in files:
+        if f.stem.lower() == nl:
+            return f
+    for f in files:
+        if nl in f.stem.lower():
+            return f
+    return None
+
+
+def _apply_frontmatter_updates(text: str, updates: dict) -> tuple[str, bool]:
+    """Aplica {campo: valor} al bloque de frontmatter YAML, preservando el resto.
+    Si no hay frontmatter, lo sintetiza. Devuelve (nuevo_texto, se_creó_frontmatter)."""
+    lines = text.split("\n")
+    if lines and lines[0].strip() == "---":
+        close = next((i for i in range(1, len(lines)) if lines[i].strip() == "---"), None)
+        if close is not None:
+            fm = lines[1:close]
+            body = lines[close + 1:]
+            present = {}
+            for i, l in enumerate(fm):
+                mm = re.match(r"^([A-Za-z0-9_]+):", l)
+                if mm:
+                    present[mm.group(1)] = i
+            for k, v in updates.items():
+                newline = f"{k}: {v}"
+                if k in present:
+                    fm[present[k]] = newline
+                else:
+                    fm.append(newline)
+            return "\n".join(["---"] + fm + ["---"] + body), False
+    # Sin frontmatter (legacy) → sintetizar uno mínimo STANDARD-compliant.
+    dom = updates.get("domain", UNCLASSIFIED)
+    sens = updates.get("sensitivity", _default_sensitivity_for(dom))
+    base = {
+        "type": updates.get("type", "concept"), "status": updates.get("status", "active"),
+        "date": datetime.now().date().isoformat(), "domain": dom, "sensitivity": sens,
+    }
+    for k, v in updates.items():
+        base[k] = v
+    fm = ["---"] + [f"{k}: {v}" for k, v in base.items()] + ["---", ""]
+    return "\n".join(fm) + "\n" + text, True
+
+
+def _update_note_impl(name: str, updates: dict) -> str:
+    path = _find_source_note(name)
+    if path is None:
+        return f"Error: note '{name}' not found under notes/. `list_notes` to see names."
+    if not updates:
+        return "Nothing to update (all fields empty)."
+    text = path.read_text(encoding="utf-8")
+    new_text, synthesized = _apply_frontmatter_updates(text, updates)
+    path.write_text(new_text, encoding="utf-8")
+    _append_changelog(
+        "update_note", f"notes/{path.name}",
+        bytes_written=path.stat().st_size,
+        summary=f"reclasificado: {', '.join(f'{k}={v}' for k, v in updates.items())}",
+        extra={"fields": list(updates.keys()), "synthesized_frontmatter": synthesized},
+    )
+    tail = " (se creó frontmatter)" if synthesized else ""
+    return (f"Updated notes/{path.name}: "
+            + ", ".join(f"{k}={v}" for k, v in updates.items())
+            + f".{tail} Call refresh_graph() to reindex.")
+
+
+@mcp.tool()
+def update_note(name: str, domain: str = "", sensitivity: str = "", status: str = "",
+                type: str = "", tags: str = "", aliases: str = "", source: str = "",
+                related: str = "") -> str:
+    """Update the frontmatter of an existing source note in notes/ (reclassify/edit).
+
+    Only non-empty args are applied; the note body and other fields are preserved.
+    Validates domain against memory/domains.yml and sensitivity against the scale.
+    Use this to fix a memory that is mis-aligned (wrong domain/sensitivity/status).
+
+    Args:
+        name: Note name (exact or partial, e.g. 'Agrosuper').
+        domain: laboral|familiar|personal|sistema|unclassified (o los de domains.yml).
+        sensitivity: publico|interno|privado|restringido.
+        status: active|archived|draft.
+        type: STANDARD §3.1 type (advisory).
+        tags/aliases/related: comma-separated; replace the field.
+        source: provenance string.
+    """
+    updates: dict = {}
+    if domain.strip():
+        d = domain.strip().lower()
+        if d not in _valid_domains():
+            return f"Error: domain '{d}' not valid. Options: {sorted(_valid_domains())}"
+        updates["domain"] = d
+    if sensitivity.strip():
+        s = sensitivity.strip().lower()
+        if s not in _sensitivity_levels():
+            return f"Error: sensitivity '{s}' not valid. Options: {_sensitivity_levels()}"
+        updates["sensitivity"] = s
+    if status.strip():
+        updates["status"] = status.strip().lower()
+    if type.strip():
+        updates["type"] = type.strip().lower()
+    if tags.strip():
+        updates["tags"] = _yaml_list(tags)
+    if aliases.strip():
+        updates["aliases"] = _yaml_list(aliases)
+    if source.strip():
+        updates["source"] = source.strip()
+    if related.strip():
+        updates["related"] = _yaml_list(related)
+    return _update_note_impl(name, updates)
+
+
+@mcp.tool()
+def set_domain(name: str, domain: str) -> str:
+    """Set the `domain` of a note (partición dura). Validates against memory/domains.yml.
+
+    Args:
+        name: Note name (exact or partial).
+        domain: laboral|familiar|personal|sistema|unclassified (o los de domains.yml).
+    """
+    d = (domain or "").strip().lower()
+    if d not in _valid_domains():
+        return f"Error: domain '{d}' not valid. Options: {sorted(_valid_domains())}"
+    return _update_note_impl(name, {"domain": d})
+
+
+@mcp.tool()
+def set_sensitivity(name: str, sensitivity: str) -> str:
+    """Set the `sensitivity` of a note. Validates against the sensitivity scale.
+
+    Args:
+        name: Note name (exact or partial).
+        sensitivity: publico|interno|privado|restringido.
+    """
+    s = (sensitivity or "").strip().lower()
+    if s not in _sensitivity_levels():
+        return f"Error: sensitivity '{s}' not valid. Options: {_sensitivity_levels()}"
+    return _update_note_impl(name, {"sensitivity": s})
 
 
 @mcp.tool()
