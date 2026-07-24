@@ -1262,6 +1262,100 @@ def set_sensitivity(name: str, sensitivity: str) -> str:
     return _update_note_impl(name, {"sensitivity": s})
 
 
+def _serialize_relations(rels: list) -> list:
+    """Lista de dicts → líneas YAML inline-flow para el bloque `relations:`."""
+    out = ["relations:"]
+    for r in rels:
+        parts = []
+        for k in ("type", "target", "confidence", "source", "why"):
+            v = r.get(k)
+            if v in (None, ""):
+                continue
+            if isinstance(v, str):
+                v = '"' + v.replace('"', "'").replace("\n", " ")[:220] + '"'
+            parts.append(f"{k}: {v}")
+        out.append("  - {" + ", ".join(parts) + "}")
+    return out
+
+
+def _set_fm_block(text: str, field: str, block_lines: list) -> str:
+    """Reemplaza (o inserta) un campo-bloque multilínea en el frontmatter YAML,
+    preservando el resto del frontmatter y el cuerpo."""
+    lines = text.split("\n")
+    if not (lines and lines[0].strip() == "---"):
+        return "\n".join(["---"] + block_lines + ["---", ""]) + "\n" + text
+    close = next((i for i in range(1, len(lines)) if lines[i].strip() == "---"), None)
+    if close is None:
+        return text
+    fm, body = lines[1:close], lines[close + 1:]
+    out_fm, i = [], 0
+    while i < len(fm):
+        if re.match(rf"^{re.escape(field)}:", fm[i]):
+            i += 1
+            while i < len(fm) and re.match(r"^\s+\S", fm[i]):  # continuaciones indentadas
+                i += 1
+            continue
+        out_fm.append(fm[i])
+        i += 1
+    return "\n".join(["---"] + out_fm + block_lines + ["---"] + body)
+
+
+@mcp.tool()
+def set_relations(note: str, relations: str) -> str:
+    """Escribe/reemplaza el bloque `relations:` (relaciones TIPADAS y DIRIGIDAS) en el
+    frontmatter de la nota FUENTE en notes/. Cada relación SALE de esta nota hacia el
+    `target`, con un `type` de memory/ontology.yml (o uno nuevo emergente). Preserva el
+    cuerpo y el resto del frontmatter. Es la contraparte estructurada de `related`.
+
+    Args:
+        note: nombre de la nota fuente (exacta o parcial).
+        relations: JSON list de objetos {type, target, confidence?, source?, why?}.
+    """
+    import json as _json
+    path = _find_source_note(note)
+    if path is None:
+        return f"Error: note '{note}' not found under notes/. `list_notes` to see names."
+    try:
+        rels = _json.loads(relations)
+        assert isinstance(rels, list)
+    except Exception as e:  # noqa: BLE001
+        return f"Error: `relations` debe ser una JSON list. {e}"
+    clean = [r for r in rels if isinstance(r, dict) and r.get("type") and r.get("target")]
+    if not clean:
+        return "Nothing to write (no valid relations: cada una necesita type + target)."
+    text = path.read_text(encoding="utf-8")
+    new_text = _set_fm_block(text, "relations", _serialize_relations(clean))
+    path.write_text(new_text, encoding="utf-8")
+    _append_changelog(
+        "set_relations", f"notes/{path.name}", bytes_written=path.stat().st_size,
+        summary=f"{len(clean)} relaciones tipadas escritas",
+        extra={"count": len(clean), "types": sorted({r['type'] for r in clean})},
+    )
+    return f"Wrote {len(clean)} typed relations to notes/{path.name}. Call refresh_graph() to reindex."
+
+
+@mcp.tool()
+def get_relations(note: str) -> str:
+    """Devuelve las relaciones tipadas del frontmatter de la nota como JSON list
+    (cada una: {type, target, confidence?, source?, why?}). '[]' si no hay."""
+    import json as _json
+    path = _find_source_note(note)
+    if path is None:
+        return "[]"
+    text = path.read_text(encoding="utf-8")
+    if not text.startswith("---"):
+        return "[]"
+    end = text.find("\n---", 3)
+    block = text[3:end] if end != -1 else ""
+    try:
+        import yaml
+        fm = yaml.safe_load(block) or {}
+        rels = fm.get("relations") or []
+    except Exception:  # noqa: BLE001
+        rels = []
+    return _json.dumps(rels if isinstance(rels, list) else [], ensure_ascii=False)
+
+
 def _read_fm_field(text: str, field: str) -> str:
     """Lee el valor crudo de un campo del frontmatter (o '' si no hay)."""
     if not text.startswith("---"):
