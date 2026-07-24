@@ -750,12 +750,25 @@ def list_notes_meta(filter: str = "") -> str:
                                 fm[mm.group(1).lower()] = mm.group(2).strip()
             except Exception:
                 pass
+            def _fmlist(key):  # parse an inline YAML list "[a, b]" or wikilinks → [names]
+                raw = fm.get(key, "")
+                raw = raw.strip().lstrip("[").rstrip("]")
+                items = []
+                for part in raw.split(","):
+                    p = part.strip().strip("'\"").strip()
+                    p = re.sub(r"^\[\[|\]\]$", "", p).strip()  # [[Wikilink]] → Wikilink
+                    if p:
+                        items.append(p)
+                return items
+
             out.append({
                 "name": f.stem,
                 "domain": (fm.get("domain") or "").lower() or "unclassified",
                 "sensitivity": (fm.get("sensitivity") or "").lower(),
                 "type": (fm.get("type") or "").lower(),
                 "status": (fm.get("status") or "").lower(),
+                "related": _fmlist("related"),
+                "aliases": _fmlist("aliases"),
             })
     return _json.dumps(out, ensure_ascii=False)
 
