@@ -726,6 +726,41 @@ def list_notes(filter: str = "") -> str:
 
 
 @mcp.tool()
+def list_notes_meta(filter: str = "") -> str:
+    """JSON con el frontmatter (domain/sensitivity/type/status) de cada nota en notes/.
+
+    Para el read-back del Memory Command Center (colorear por dominio, dashboards).
+    Solo lectura. Devuelve un array JSON de {name, domain, sensitivity, type, status}.
+    """
+    import json as _json
+    out = []
+    if NOTES_DIR.exists():
+        for f in sorted(NOTES_DIR.rglob("*.md")):
+            if filter and filter.lower() not in f.stem.lower():
+                continue
+            fm: dict = {}
+            try:
+                text = f.read_text(encoding="utf-8")
+                if text.startswith("---"):
+                    end = text.find("\n---", 3)
+                    if end != -1:
+                        for line in text[3:end].split("\n"):
+                            mm = re.match(r"^([A-Za-z0-9_]+):\s*(.*)$", line.strip())
+                            if mm:
+                                fm[mm.group(1).lower()] = mm.group(2).strip()
+            except Exception:
+                pass
+            out.append({
+                "name": f.stem,
+                "domain": (fm.get("domain") or "").lower() or "unclassified",
+                "sensitivity": (fm.get("sensitivity") or "").lower(),
+                "type": (fm.get("type") or "").lower(),
+                "status": (fm.get("status") or "").lower(),
+            })
+    return _json.dumps(out, ensure_ascii=False)
+
+
+@mcp.tool()
 def read_memory(name: str = "") -> str:
     """Read a memory file or list all memory files.
     
