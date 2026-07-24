@@ -761,6 +761,13 @@ def list_notes_meta(filter: str = "") -> str:
                         items.append(p)
                 return items
 
+            att = []
+            raw_att = fm.get("attachments", "")
+            if raw_att.strip().startswith("["):
+                try:
+                    att = _json.loads(raw_att)
+                except Exception:
+                    att = []
             out.append({
                 "name": f.stem,
                 "domain": (fm.get("domain") or "").lower() or "unclassified",
@@ -769,6 +776,7 @@ def list_notes_meta(filter: str = "") -> str:
                 "status": (fm.get("status") or "").lower(),
                 "related": _fmlist("related"),
                 "aliases": _fmlist("aliases"),
+                "attachments": att,
             })
     return _json.dumps(out, ensure_ascii=False)
 
@@ -1252,6 +1260,52 @@ def set_sensitivity(name: str, sensitivity: str) -> str:
     if s not in _sensitivity_levels():
         return f"Error: sensitivity '{s}' not valid. Options: {_sensitivity_levels()}"
     return _update_note_impl(name, {"sensitivity": s})
+
+
+def _read_fm_field(text: str, field: str) -> str:
+    """Lee el valor crudo de un campo del frontmatter (o '' si no hay)."""
+    if not text.startswith("---"):
+        return ""
+    end = text.find("\n---", 3)
+    block = text[3:end] if end != -1 else ""
+    m = re.search(rf"^{field}:\s*(.*)$", block, re.MULTILINE)
+    return m.group(1).strip() if m else ""
+
+
+@mcp.tool()
+def attach_file(note: str, name: str, ref: str, mime: str = "",
+                size: str = "0", sensitivity: str = "") -> str:
+    """Registra el ENLACE de un adjunto en el frontmatter de una nota (Memory Command
+    Center H4). Los BYTES viven en el object store (MinIO, gestionado por el BFF);
+    esto guarda solo la metadata: name/ref/mime/size/sensitivity en `attachments`.
+
+    Args:
+        note: Nota destino (exacta o parcial).
+        name: Nombre de archivo (ej. 'Contrato.pdf').
+        ref:  Referencia inmutable en el object store (ej. 'sha256:abc…').
+        mime: Tipo MIME. size: bytes. sensitivity: publico|interno|privado|restringido.
+    """
+    import json as _json
+    path = _find_source_note(note)
+    if path is None:
+        return f"Error: note '{note}' not found under notes/"
+    text = path.read_text(encoding="utf-8")
+    raw = _read_fm_field(text, "attachments")
+    try:
+        cur = _json.loads(raw) if raw.strip().startswith("[") else []
+    except Exception:
+        cur = []
+    try:
+        sz = int(size)
+    except Exception:
+        sz = 0
+    cur.append({"name": name, "ref": ref, "mime": mime or "application/octet-stream",
+                "size": sz, "sens": (sensitivity or "interno").strip().lower()})
+    new_text, _ = _apply_frontmatter_updates(text, {"attachments": _json.dumps(cur, ensure_ascii=False)})
+    path.write_text(new_text, encoding="utf-8")
+    _append_changelog("attach_file", f"notes/{path.name}", bytes_written=sz,
+                      summary=f"adjunto {name} ({ref})", extra={"ref": ref, "mime": mime})
+    return f"Attached {name} to notes/{path.name} (ref {ref})."
 
 
 @mcp.tool()
