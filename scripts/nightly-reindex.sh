@@ -34,6 +34,10 @@ if [ -n "$ENV_FILE" ] && [ -f "$ENV_FILE" ]; then
     set -a && . "$ENV_FILE" && set +a
 fi
 
+# Resolve graphify to an absolute path (it lives in the Hermes venv, which is
+# NOT in PATH for the watchdog cron). Falls back to bare `graphify` when unset.
+GRAPHIFY="${MEMORY_GRAPHIFY_BIN:-graphify}"
+
 MEMORY_KB_DIR="${MEMORY_KB_DIR:-$HOME/knowledge-base}"
 GRAPH="$MEMORY_KB_DIR/graphify-out/graph.json"
 LABELS="$MEMORY_KB_DIR/graphify-out/.graphify_labels.json"
@@ -95,13 +99,13 @@ cd "$MEMORY_KB_DIR" || { echo "$(date -Iseconds) ERROR: cd $MEMORY_KB_DIR failed
 STATUS="ok"
 ERR=""
 
-if ! graphify update . --force >> "$LOG" 2>&1; then
+if ! "$GRAPHIFY" update . --force >> "$LOG" 2>&1; then
     STATUS="error"; ERR="graphify update failed"
 fi
-if [ "$STATUS" = "ok" ] && ! graphify cluster-only . --graph "$GRAPH" >> "$LOG" 2>&1; then
+if [ "$STATUS" = "ok" ] && ! "$GRAPHIFY" cluster-only . --graph "$GRAPH" >> "$LOG" 2>&1; then
     STATUS="error"; ERR="graphify cluster-only failed"
 fi
-if [ "$STATUS" = "ok" ] && ! graphify export obsidian \
+if [ "$STATUS" = "ok" ] && ! "$GRAPHIFY" export obsidian \
         --graph "$GRAPH" --labels "$LABELS" --dir "$VAULT" >> "$LOG" 2>&1; then
     STATUS="error"; ERR="graphify export obsidian failed"
 fi
