@@ -180,3 +180,29 @@ the JSON-RPC result.
 
 See `prompts/llm-bootstrap.md` for a copy-pasteable initial system prompt that
 teaches any LLM the correct usage patterns.
+
+## Session handoff
+
+Use two clients connected to a disposable knowledge base. In the first client,
+call `save_session` with `project`, `summary` and optionally `client` or `tags`.
+Include the decision, the next step and a source reference in the summary. In
+the second client, call `resume_session` with the same project name. Confirm
+that the response includes the checkpoint and its source path. Older sessions
+without a project are still available through `read_memory`.
+
+Project labels filter checkpoint lookup within a knowledge base. Use separate
+knowledge bases and controlled endpoint access for isolation between clients.
+
+The local pilot ran the real Codex and Hermes applications over a loopback HTTP
+endpoint with a disposable base. Codex saved a fictional checkpoint. Hermes
+read the checkpoint and its underlying note, then confirmed that a second project
+had no checkpoint. The Codex pilot allowed only `save_session` for its temporary
+MCP connection. The Hermes pilot selected the configured MCP server by its name
+as the toolset and exposed only `resume_session` and `read_note`.
+
+The local regression suite uses disposable bases and a local Git remote.
+Run it with the installed MCP environment.
+
+```bash
+python -m unittest discover -s tests -v
+```

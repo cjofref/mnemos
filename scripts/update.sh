@@ -57,7 +57,7 @@ bash "$REPO_DIR/scripts/memory-mcp.sh" start
 
 # 6. Smoke test
 sleep 2
-HOST="${MEMORY_MCP_HOST:-0.0.0.0}"
+HOST="${MEMORY_MCP_HOST:-127.0.0.1}"
 PORT="${MEMORY_MCP_PORT:-8765}"
 # When HOST is 0.0.0.0, prefer localhost for the smoke test.
 [ "$HOST" = "0.0.0.0" ] && HOST="127.0.0.1"
