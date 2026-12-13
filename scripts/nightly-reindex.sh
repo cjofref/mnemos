@@ -11,15 +11,34 @@
 #   3. $XDG_CONFIG_HOME/memory-mcp/memory-mcp.env
 #   4. $HOME/.config/memory-mcp/memory-mcp.env
 #
-# Coordinates with the MCP server via $MEMORY_INDEX_LOCK so a live
-# refresh_graph() call and this cron never collide.
+# Run with --watchdog to retry a failed index or Git backup independently.
+# Uses the same persistent flock file as refresh_graph().
 
 set -u
 
 ENV_FILE=""
-TRIGGER="${1:-cron:nightly}"
-if [ "${1-}" = "--config" ]; then
-    ENV_FILE="$2"; TRIGGER="${3:-cron:nightly}"; shift 3
+WATCHDOG=0
+TRIGGER=""
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --config)
+            [ "$#" -ge 2 ] || { echo "--config requires a file" >&2; exit 2; }
+            ENV_FILE="$2"
+            shift 2
+            ;;
+        --watchdog) WATCHDOG=1; shift ;;
+        --*) echo "Unknown option: $1" >&2; exit 2 ;;
+        *)
+            [ -z "$TRIGGER" ] || { echo "Only one trigger is supported" >&2; exit 2; }
+            TRIGGER="$1"
+            shift
+            ;;
+    esac
+done
+if [ "$WATCHDOG" = "1" ]; then
+    TRIGGER="${TRIGGER:-cron:watchdog-fallback}"
+else
+    TRIGGER="${TRIGGER:-cron:nightly}"
 fi
 ENV_FILE="${ENV_FILE:-${MEMORY_MCP_ENV_FILE:-}}"
 if [ -z "$ENV_FILE" ]; then
@@ -39,10 +58,13 @@ fi
 GRAPHIFY="${MEMORY_GRAPHIFY_BIN:-graphify}"
 
 MEMORY_KB_DIR="${MEMORY_KB_DIR:-$HOME/knowledge-base}"
-GRAPH="$MEMORY_KB_DIR/graphify-out/graph.json"
-LABELS="$MEMORY_KB_DIR/graphify-out/.graphify_labels.json"
-VAULT="$MEMORY_KB_DIR/graphify-out/obsidian"
-LOCK="${MEMORY_INDEX_LOCK:-/tmp/memory-mcp-index.lock}"
+MEMORY_DIR="${MEMORY_DIR:-$MEMORY_KB_DIR/memory}"
+GRAPH="${MEMORY_GRAPH_JSON:-$MEMORY_KB_DIR/graphify-out/graph.json}"
+LABELS="${MEMORY_LABELS_JSON:-$MEMORY_KB_DIR/graphify-out/.graphify_labels.json}"
+VAULT="${MEMORY_OBSIDIAN_VAULT:-$MEMORY_KB_DIR/graphify-out/obsidian}"
+INDEX_STATE="${MEMORY_INDEX_STATE:-$MEMORY_DIR/.index_state.json}"
+CHANGELOG="${MEMORY_CHANGELOG:-$MEMORY_DIR/changelog.jsonl}"
+LOCK="${MEMORY_INDEX_LOCK:-/tmp/memory_mcp_index.lock}"
 LOG="${MEMORY_NIGHTLY_LOG:-/tmp/memory-mcp-nightly.log}"
 LOG_MAX_BYTES=$((5 * 1024 * 1024))
 LOG_KEEP=4
@@ -54,7 +76,18 @@ GIT_AUTHOR="${MEMORY_GIT_AUTHOR:-memory-mcp <memory-mcp@localhost>}"
 SELF="$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null || echo "${BASH_SOURCE[0]}")"
 SELF_DIR="$(cd "$(dirname "$SELF")" && pwd)"
 SERVER_PY="${MEMORY_MCP_SERVER_PY:-$SELF_DIR/../src/memory_mcp/server.py}"
-HEALTH_HISTORY="$MEMORY_KB_DIR/memory/health-history.jsonl"
+HEALTH_HISTORY="$MEMORY_DIR/health-history.jsonl"
+
+# Keep the lock file in place. Both Bash and the MCP server lock its inode.
+mkdir -p "$(dirname "$LOCK")" || exit 1
+exec {INDEX_FD}>>"$LOCK" || exit 1
+flock -n -E 75 "$INDEX_FD"
+LOCK_STATUS=$?
+if [ "$LOCK_STATUS" = "75" ]; then
+    echo "$(date -Iseconds) SKIP: index already running" >> "$LOG"
+    exit 0
+fi
+[ "$LOCK_STATUS" = "0" ] || exit "$LOCK_STATUS"
 
 # -- Log rotation ------------------------------------------------------------
 if [ -f "$LOG" ]; then
@@ -73,30 +106,44 @@ if [ -f "$LOG" ]; then
     fi
 fi
 
-# -- Lock acquisition --------------------------------------------------------
-if [ -f "$LOCK" ]; then
-    LOCK_PID=$(cat "$LOCK" 2>/dev/null || echo "")
-    if [ -n "$LOCK_PID" ] && kill -0 "$LOCK_PID" 2>/dev/null; then
-        echo "$(date -Iseconds) SKIP: index already running (PID $LOCK_PID)" >> "$LOG"
-        exit 0
-    fi
-    rm -f "$LOCK"
-fi
-echo $$ > "$LOCK"
-trap 'rm -f "$LOCK"' EXIT INT TERM
-
 if [ -n "${MEMORY_VENV_ACTIVATE:-}" ] && [ -f "$MEMORY_VENV_ACTIVATE" ]; then
     # shellcheck disable=SC1090
     . "$MEMORY_VENV_ACTIVATE"
 fi
 
-# -- Reindex -----------------------------------------------------------------
-echo "===== $(date -Iseconds) START nightly reindex (trigger=$TRIGGER) =====" >> "$LOG"
-START=$(date +%s)
-
+if [ -n "${MEMORY_GRAPHIFY_EXTRA_PATH:-}" ]; then
+    export PATH="$MEMORY_GRAPHIFY_EXTRA_PATH:$PATH"
+fi
 cd "$MEMORY_KB_DIR" || { echo "$(date -Iseconds) ERROR: cd $MEMORY_KB_DIR failed" >> "$LOG"; exit 1; }
 
+state_succeeded_today() {
+    python3 - "$1" "${2-}" <<'PY_STATE'
+import json
+import sys
+from datetime import date
+from pathlib import Path
+
+try:
+    state = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+    valid = state["status"] == "ok" and state["last_run"][:10] == date.today().isoformat()
+    if sys.argv[2]:
+        valid = valid and state.get("revision") == sys.argv[2]
+except (OSError, ValueError, KeyError, TypeError):
+    valid = False
+sys.exit(0 if valid else 1)
+PY_STATE
+}
+
+# -- Reindex -----------------------------------------------------------------
 STATUS="ok"
+DURATION=0
+RUN_INDEX=1
+if [ "$WATCHDOG" = "1" ] && [ -s "$GRAPH" ] && state_succeeded_today "$INDEX_STATE"; then
+    RUN_INDEX=0
+fi
+if [ "$RUN_INDEX" = "1" ]; then
+echo "===== $(date -Iseconds) START nightly reindex (trigger=$TRIGGER) =====" >> "$LOG"
+START=$(date +%s)
 ERR=""
 
 if ! "$GRAPHIFY" update . --force >> "$LOG" 2>&1; then
@@ -113,23 +160,23 @@ fi
 DURATION=$(( $(date +%s) - START ))
 
 # -- Write state + changelog via Python --------------------------------------
-python3 - "$STATUS" "$ERR" "$DURATION" "$TRIGGER" "$MEMORY_KB_DIR" <<'PY' >> "$LOG" 2>&1
+python3 - "$STATUS" "$ERR" "$DURATION" "$TRIGGER" "$GRAPH" "$INDEX_STATE" "$CHANGELOG" <<'PY' >> "$LOG" 2>&1 || STATUS="error"
 import json, sys
 from datetime import datetime
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 
-status, err, duration_s, trigger, kb_str = sys.argv[1:6]
+status, err, duration_s, trigger = sys.argv[1:5]
 duration_s = int(duration_s)
-kb = Path(kb_str)
-graph_p = kb / "graphify-out" / "graph.json"
-state_p = kb / "memory" / ".index_state.json"
-changelog_p = kb / "memory" / "changelog.jsonl"
+graph_p, state_p, changelog_p = map(Path, sys.argv[5:8])
 
 now = datetime.now().astimezone().isoformat(timespec="seconds")
 
 nodes = edges = 0
 try:
     g = json.loads(graph_p.read_text())
+    if not isinstance(g.get("nodes"), list) or not isinstance(g.get("links"), list):
+        raise ValueError("expected nodes and links arrays")
     nodes = len(g.get("nodes", []))
     edges = len(g.get("links", []))
 except Exception as e:
@@ -147,7 +194,14 @@ state = {
 if err:
     state["error"] = err[:500]
 state_p.parent.mkdir(parents=True, exist_ok=True)
-state_p.write_text(json.dumps(state, indent=2, ensure_ascii=False))
+with NamedTemporaryFile(mode="w", encoding="utf-8", dir=state_p.parent, delete=False) as stream:
+    temp = Path(stream.name)
+    try:
+        json.dump(state, stream, indent=2, ensure_ascii=False)
+        stream.close()
+        temp.replace(state_p)
+    finally:
+        temp.unlink(missing_ok=True)
 
 changelog_p.parent.mkdir(parents=True, exist_ok=True)
 entry = {
@@ -164,47 +218,8 @@ with open(changelog_p, "a", encoding="utf-8") as fp:
     fp.write(json.dumps(entry, ensure_ascii=False) + "\n")
 
 print(f"state written: status={status} nodes={nodes} edges={edges} duration={duration_s}s")
+sys.exit(0 if status == "ok" else 1)
 PY
-
-# -- Git auto-commit + push (best effort) ------------------------------------
-GIT_PUSHED="no"
-if [ "$STATUS" = "ok" ] && [ "$GIT_AUTOCOMMIT" = "1" ]; then
-    cd "$MEMORY_KB_DIR"
-    if [ -d ".git" ] && git rev-parse --is-inside-work-tree > /dev/null 2>&1; then
-        NODES=$(python3 -c "import json; print(len(json.load(open('$GRAPH'))['nodes']))" 2>/dev/null || echo "?")
-        EDGES=$(python3 -c "import json; print(len(json.load(open('$GRAPH'))['links']))" 2>/dev/null || echo "?")
-        DATE=$(date -Idate)
-        COMMITTED="no"
-        if ! git diff --quiet HEAD 2>/dev/null || [ -n "$(git status --porcelain)" ]; then
-            git add -A >> "$LOG" 2>&1
-            if git commit -m "auto: nightly reindex $DATE ($NODES nodes, $EDGES edges)" \
-                          --author "$GIT_AUTHOR" >> "$LOG" 2>&1; then
-                echo "$(date -Iseconds) git commit ok" >> "$LOG"
-                COMMITTED="yes"
-            else
-                echo "$(date -Iseconds) git commit FAILED" >> "$LOG"
-            fi
-        else
-            echo "$(date -Iseconds) git: no changes to commit" >> "$LOG"
-        fi
-
-        if git remote get-url origin >/dev/null 2>&1; then
-            BRANCH=$(git symbolic-ref --short HEAD 2>/dev/null || echo "main")
-            if [ "$COMMITTED" = "yes" ] || ! git diff --quiet "origin/$BRANCH" HEAD 2>/dev/null; then
-                if git push origin "$BRANCH" >> "$LOG" 2>&1; then
-                    echo "$(date -Iseconds) git push: origin/$BRANCH ok" >> "$LOG"
-                    GIT_PUSHED="yes"
-                else
-                    echo "$(date -Iseconds) git push FAILED (offline? auth? diverged?)" >> "$LOG"
-                fi
-            else
-                echo "$(date -Iseconds) git push: nothing to push" >> "$LOG"
-            fi
-        else
-            echo "$(date -Iseconds) git push: no 'origin' remote — skipping" >> "$LOG"
-        fi
-    fi
-fi
 
 # -- Health snapshot (trend tracking + regression alert) ---------------------
 # Reuses the server's own audit (_audit_memory via `--audit`) so what the cron
@@ -239,6 +254,61 @@ PY
     fi
 fi
 
-echo "===== $(date -Iseconds) END nightly reindex (status=$STATUS duration=${DURATION}s pushed=$GIT_PUSHED) =====" >> "$LOG"
+fi # RUN_INDEX
 
-[ "$STATUS" = "ok" ] || exit 1
+# -- Git backup --------------------------------------------------------------
+backup_kb() {
+    local branch revision state changes backup_status="ok"
+    branch=$(git symbolic-ref --quiet --short HEAD) || return 1
+    state=$(git rev-parse --git-path memory-mcp-backup.json) || return 1
+    changes=$(git status --porcelain) || return 1
+    revision=$(git rev-parse --verify HEAD 2>/dev/null || true)
+    if [ "$RUN_INDEX" = "0" ] && [ -n "$revision" ] &&
+        [ -z "$changes" ] && state_succeeded_today "$state" "$revision"; then
+        return 0
+    fi
+
+    if [ "$STATUS" = "ok" ] && [ -n "$changes" ]; then
+        if ! git add -A || ! MEMORY_GIT_AUTOPUSH=0 git commit -m "auto: nightly memory backup $(date -Idate)" --author "$GIT_AUTHOR"; then
+            backup_status="error"
+        fi
+    fi
+    revision=$(git rev-parse --verify HEAD 2>/dev/null || true)
+    if [ "$backup_status" = "ok" ]; then
+        if [ -z "$revision" ] || ! GIT_TERMINAL_PROMPT=0 git push origin "$revision:refs/heads/$branch"; then
+            backup_status="error"
+        fi
+    fi
+    python3 - "$state" "$backup_status" "$revision" <<'PY_BACKUP' || return 1
+import json
+import sys
+from datetime import datetime
+from pathlib import Path
+from tempfile import NamedTemporaryFile
+
+state, status, revision = sys.argv[1:]
+path = Path(state)
+with NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as stream:
+    temp = Path(stream.name)
+    try:
+        json.dump({"last_run": datetime.now().astimezone().isoformat(timespec="seconds"),
+                   "status": status, "revision": revision}, stream, indent=2)
+        stream.close()
+        temp.replace(path)
+    finally:
+        temp.unlink(missing_ok=True)
+PY_BACKUP
+    [ "$backup_status" = "ok" ]
+}
+
+BACKUP_STATUS="skipped"
+if [ "$GIT_AUTOCOMMIT" = "1" ] && [ -e ".git" ] && git remote get-url origin > /dev/null 2>&1; then
+    if backup_kb >> "$LOG" 2>&1; then
+        BACKUP_STATUS="ok"
+    else
+        BACKUP_STATUS="error"
+    fi
+fi
+
+echo "===== $(date -Iseconds) END nightly reindex (status=$STATUS duration=${DURATION}s backup=$BACKUP_STATUS) =====" >> "$LOG"
+[ "$STATUS" = "ok" ] && [ "$BACKUP_STATUS" != "error" ]

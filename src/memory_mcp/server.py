@@ -21,9 +21,11 @@ import os
 import re
 import time
 import json
-import errno
+import fcntl
 import shutil
 import subprocess
+import sys
+from tempfile import NamedTemporaryFile
 from pathlib import Path
 from datetime import datetime
 
@@ -60,7 +62,7 @@ GRAPHIFY_EXTRA_PATH = os.environ.get("MEMORY_GRAPHIFY_EXTRA_PATH", "")
 
 # ─── Helpers ─────────────────────────────────────────────────────────────
 
-def _run_graphify(cmd_args: list[str], timeout: int = 30) -> str:
+def _run_graphify(cmd_args: list[str], timeout: int = 30, *, check: bool = False) -> str:
     """Run a graphify CLI command and return stdout."""
     env = dict(os.environ)
     if GRAPHIFY_EXTRA_PATH:
@@ -72,13 +74,20 @@ def _run_graphify(cmd_args: list[str], timeout: int = 30) -> str:
             cwd=str(KNOWLEDGE_BASE),
             env=env,
         )
-        return result.stdout.strip() or result.stderr.strip()
+        output = result.stdout.strip() or result.stderr.strip()
+        if check and result.returncode:
+            raise RuntimeError(f"graphify {cmd_args[0]} exited {result.returncode}: {output[-500:]}")
+        return output
     except FileNotFoundError:
+        if check:
+            raise
         return (
             f"Error: '{GRAPHIFY_BIN}' not found on PATH. Set MEMORY_GRAPHIFY_BIN to "
             "an absolute path or MEMORY_GRAPHIFY_EXTRA_PATH to a directory containing it."
         )
     except Exception as e:
+        if check:
+            raise
         return f"Error: {e}"
 
 
@@ -87,6 +96,8 @@ def _load_graph_stats() -> dict:
     try:
         with open(GRAPH_JSON) as f:
             g = json.load(f)
+        if not isinstance(g.get("nodes"), list) or not isinstance(g.get("links"), list):
+            raise ValueError("expected nodes and links arrays")
         communities = set()
         for node in g.get("nodes", []):
             c = node.get("community")
@@ -197,6 +208,16 @@ def _connections_block(stub: str) -> str:
     return "\n".join(out).strip()
 
 
+def _contained_file(root: Path, name: str) -> Path | None:
+    """Allow relative Markdown paths, including sessions, inside the requested layer."""
+    candidate = Path(name)
+    if candidate.is_absolute() or ".." in candidate.parts:
+        return None
+    root = root.resolve()
+    path = (root / name).resolve()
+    return path if path.is_relative_to(root) and path.is_file() else None
+
+
 def _read_obsidian_note(name: str) -> str:
     """Read a note by name, always preferring real content over the vault stub.
 
@@ -204,21 +225,20 @@ def _read_obsidian_note(name: str) -> str:
     node with its `source_file:` content spliced in, (3) the vault stub alone."""
     # 1) Curated source in notes/ (highest priority — the editorial layer)
     if NOTES_DIR.exists():
-        candidate = NOTES_DIR / (name if name.endswith(".md") else f"{name}.md")
-        if candidate.exists() and candidate.is_file():
+        candidate = _contained_file(NOTES_DIR, name if name.endswith(".md") else f"{name}.md")
+        if candidate:
             return f"[source: notes/{candidate.name}]\n\n" + candidate.read_text(encoding="utf-8")
         for f in NOTES_DIR.rglob("*.md"):
-            if f.stem == name or f.stem.lower() == name.lower() or name.lower() in f.stem.lower():
-                return f"[source: {f.relative_to(KNOWLEDGE_BASE)}]\n\n" + f.read_text(encoding="utf-8")
+            if name.lower() in f.stem.lower() and _contained_file(NOTES_DIR, str(f.relative_to(NOTES_DIR))):
+                return f"[source: notes/{f.relative_to(NOTES_DIR)}]\n\n" + f.read_text(encoding="utf-8")
 
     # 2) Vault node — locate the stub, then splice in canonical source_file content
-    md_file = OBSIDIAN_VAULT / f"{name}.md"
-    if not md_file.exists():
+    md_file = _contained_file(OBSIDIAN_VAULT, name if name.endswith(".md") else f"{name}.md")
+    if md_file is None:
         for f in OBSIDIAN_VAULT.glob("*.md"):
-            if name.lower() in f.stem.lower():
-                md_file = f
+            if name.lower() in f.stem.lower() and (md_file := _contained_file(OBSIDIAN_VAULT, f.name)):
                 break
-    if md_file.exists():
+    if md_file is not None:
         stub = md_file.read_text(encoding="utf-8")
         src = _node_source_path(md_file)
         if src:
@@ -305,12 +325,14 @@ def _read_memory_file(name: str | None = None) -> str:
     """Read memory/*.md files. Includes sessions/ subdirectory."""
     if name:
         # Try direct match first, then rglob for subdirs (e.g. sessions/YYYY-MM-DD.md)
-        candidate = MEMORY_DIR / (name if name.endswith(".md") else f"{name}.md")
-        if candidate.exists() and candidate.is_file():
+        candidate = _contained_file(MEMORY_DIR, name if name.endswith(".md") else f"{name}.md")
+        if candidate:
             return candidate.read_text(encoding="utf-8")
         for f in MEMORY_DIR.rglob("*.md"):
             if f.name == name or f.name == f"{name}.md" or f.stem == name:
-                return f.read_text(encoding="utf-8")
+                candidate = _contained_file(MEMORY_DIR, str(f.relative_to(MEMORY_DIR)))
+                if candidate:
+                    return candidate.read_text(encoding="utf-8")
         return f"Memory file '{name}' not found."
     # List all — include subdirs, show relative path
     if not MEMORY_DIR.exists():
@@ -324,8 +346,8 @@ def _read_memory_file(name: str | None = None) -> str:
 def _read_charlas(name: str | None = None) -> str:
     """Read charlas/*.md files."""
     if name:
-        f = CHARLAS_DIR / name if name.endswith(".md") else CHARLAS_DIR / f"{name}.md"
-        if f.exists():
+        f = _contained_file(CHARLAS_DIR, name if name.endswith(".md") else f"{name}.md")
+        if f:
             return f.read_text(encoding="utf-8")
         return f"Charlas file '{name}' not found."
     files = sorted(CHARLAS_DIR.glob("*.md")) if CHARLAS_DIR.exists() else []
@@ -379,41 +401,15 @@ def _write_index_state(status: str, duration_sec: float, trigger: str = "manual"
     }
     if error:
         state["error"] = error[:500]
-    try:
-        INDEX_STATE.parent.mkdir(parents=True, exist_ok=True)
-        INDEX_STATE.write_text(json.dumps(state, indent=2, ensure_ascii=False), encoding="utf-8")
-    except Exception:
-        pass
-
-
-def _acquire_index_lock() -> tuple[bool, str]:
-    """Try to acquire the index lock. Returns (ok, reason). Stale locks (dead PID) are cleared."""
-    if INDEX_LOCK.exists():
+    INDEX_STATE.parent.mkdir(parents=True, exist_ok=True)
+    with NamedTemporaryFile(mode="w", encoding="utf-8", dir=INDEX_STATE.parent, delete=False) as stream:
+        temp = Path(stream.name)
         try:
-            pid = int(INDEX_LOCK.read_text().strip() or "0")
-            if pid > 0:
-                try:
-                    os.kill(pid, 0)
-                    return False, f"Index already running (PID {pid})"
-                except OSError as e:
-                    if e.errno == errno.ESRCH:
-                        INDEX_LOCK.unlink(missing_ok=True)  # stale
-                    else:
-                        return False, f"Cannot check lock owner: {e}"
-        except (ValueError, OSError):
-            INDEX_LOCK.unlink(missing_ok=True)
-    try:
-        INDEX_LOCK.write_text(str(os.getpid()))
-        return True, "acquired"
-    except Exception as e:
-        return False, f"Cannot write lock: {e}"
-
-
-def _release_index_lock() -> None:
-    try:
-        INDEX_LOCK.unlink(missing_ok=True)
-    except Exception:
-        pass
+            json.dump(state, stream, indent=2, ensure_ascii=False)
+            stream.close()
+            temp.replace(INDEX_STATE)
+        finally:
+            temp.unlink(missing_ok=True)
 
 
 def _safe_filename(name: str) -> str:
@@ -457,7 +453,7 @@ def _append_markdown(path: Path, content: str, title: str | None) -> str:
 
 from mcp.server.fastmcp import FastMCP
 
-_SERVER_INSTRUCTIONS = """Memory Unified Server — 24 tools for durable read/write over a knowledge system
+_SERVER_INSTRUCTIONS = """Memory Unified Server — durable read/write over a knowledge system
 (graphify graph + Obsidian vault + memory/*.md + charlas/*.md + notes/*.md).
 
 THE STANDARD: all writes follow `memory/STANDARD.md` (read it once via read_memory("STANDARD")).
@@ -501,7 +497,9 @@ WRITE WHEN durable information appears (NOT every turn — be selective):
   - Material for talks/presentations →
       `add_charla(content, title)`.
   - End of a substantive session →
-      `save_session(summary, client, tags)`.
+      `save_session(summary, client, tags, project)`. Include the decision, rationale,
+      next step and note references. Use the same project name in
+      `resume_session(project)` when continuing from another client.
   - If the query required 3+ turns to answer correctly →
       `record_mcs(question, turns, precision='low', sources, notes)` for the autoresearch loop.
 
@@ -548,7 +546,7 @@ be logged with `record_mcs` so the strategy layer can improve."""
 mcp = FastMCP(
     name=os.environ.get("MEMORY_MCP_NAME", "Memory Unified Server"),
     instructions=_SERVER_INSTRUCTIONS,
-    host=os.environ.get("MEMORY_MCP_HOST", "0.0.0.0"),
+    host=os.environ.get("MEMORY_MCP_HOST", "127.0.0.1"),
     port=int(os.environ.get("MEMORY_MCP_PORT", "8765")),
     streamable_http_path=os.environ.get("MEMORY_MCP_PATH", "/mcp"),
 )
@@ -1403,7 +1401,7 @@ def attach_file(note: str, name: str, ref: str, mime: str = "",
 
 
 @mcp.tool()
-def save_session(summary: str, client: str = "", tags: str = "") -> str:
+def save_session(summary: str, client: str = "", tags: str = "", project: str = "") -> str:
     """Persist an end-of-session summary. Great for the last turn of a chat.
 
     Args:
@@ -1411,6 +1409,7 @@ def save_session(summary: str, client: str = "", tags: str = "") -> str:
         client: LLM client name — e.g. 'claude-desktop', 'claude-code', 'chatgpt',
                 'lmstudio', 'openclaw', 'hermes'. Free-form; used only for filename.
         tags: Comma-separated tags — e.g. 'mcp,fix,deployment'.
+        project: Optional project name for exact lookup with resume_session.
     """
     if not summary or not summary.strip():
         return "Error: summary is empty"
@@ -1418,32 +1417,82 @@ def save_session(summary: str, client: str = "", tags: str = "") -> str:
     date = now.date().isoformat()
     time = now.strftime("%H%M%S")
     client_slug = _safe_filename(client) or "unknown"
-    fname = f"{date}-{time}-{client_slug}.md"
-    path = _resolve_under(SESSIONS_DIR, fname)
-    if path is None:
-        return "Error: could not resolve session path"
-    path.parent.mkdir(parents=True, exist_ok=True)
+    stem = f"{date}-{time}-{client_slug}"
+    project = project.strip()
+    SESSIONS_DIR.mkdir(parents=True, exist_ok=True)
     tag_list = [t.strip() for t in tags.split(",") if t.strip()]
     frontmatter = [
         "---",
         f"date: {date}",
         f"time: {time}",
         f"client: {client_slug}",
-        f"tags: [{', '.join(tag_list)}]",
+        f"tags: {json.dumps(tag_list, ensure_ascii=False)}",
+        *([f"project: {json.dumps(project, ensure_ascii=False)}"] if project else []),
         "---",
         "",
         f"# Session {date} {time} ({client_slug})",
         "",
     ]
-    path.write_text("\n".join(frontmatter) + summary.strip() + "\n", encoding="utf-8")
+    body = "\n".join(frontmatter) + summary.strip() + "\n"
+    with NamedTemporaryFile(mode="w", encoding="utf-8", dir=SESSIONS_DIR, delete=False) as stream:
+        temp = Path(stream.name)
+        try:
+            stream.write(body)
+            stream.close()
+            sequence = 1
+            while True:
+                fname = f"{stem}.md" if sequence == 1 else f"{stem}-{sequence}.md"
+                try:
+                    os.link(temp, SESSIONS_DIR / fname)
+                    break
+                except FileExistsError:
+                    sequence += 1
+        finally:
+            temp.unlink(missing_ok=True)
     _append_changelog(
         "save_session",
         f"memory/sessions/{fname}",
-        bytes_written=path.stat().st_size,
+        bytes_written=len(body.encode("utf-8")),
         summary=summary[:180],
-        extra={"client": client_slug, "tags": tag_list},
+        extra={"client": client_slug, "tags": tag_list, "project": project},
     )
     return f"Session saved: memory/sessions/{fname}"
+
+
+@mcp.tool()
+def resume_session(project: str) -> str:
+    """Read the latest saved checkpoint for an exact project in this knowledge base."""
+    project = project.strip().casefold()
+    if not project:
+        return "Error: project is required"
+    sessions = []
+    for entry in SESSIONS_DIR.glob("*.md"):
+        path = _contained_file(SESSIONS_DIR, entry.name)
+        if path:
+            try:
+                sessions.append((entry.name[:17], path.stat().st_mtime_ns, entry.name, path))
+            except FileNotFoundError:
+                continue
+    for _, _, name, path in sorted(sessions, reverse=True):
+        try:
+            text = path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            continue
+        if not text.startswith("---\n"):
+            continue
+        frontmatter, separator, _ = text[4:].partition("\n---\n")
+        if not separator:
+            continue
+        for line in frontmatter.splitlines():
+            if line.startswith("project: "):
+                try:
+                    stored = json.loads(line.removeprefix("project: "))
+                except ValueError:
+                    break
+                if isinstance(stored, str) and stored.casefold() == project:
+                    return f"[source: memory/sessions/{name}]\n\n{text}"
+                break
+    return "No saved checkpoint for this project."
 
 
 @mcp.tool()
@@ -1457,17 +1506,23 @@ def refresh_graph(export_vault: bool = True, trigger: str = "manual") -> str:
         export_vault: Also regenerate the Obsidian vault view. Default True.
         trigger: Free-form label for state/changelog ('manual', 'cron:nightly', 'agent:hermes').
     """
-    ok, reason = _acquire_index_lock()
-    if not ok:
-        return f"Refused: {reason}. Try again in a moment or check /tmp/memory_mcp_index.lock."
+    INDEX_LOCK.parent.mkdir(parents=True, exist_ok=True)
+    with INDEX_LOCK.open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return "Refused: index already running. Try again in a moment."
+        return _refresh_locked(export_vault, trigger)
 
+
+def _refresh_locked(export_vault: bool, trigger: str) -> str:
     start = time.time()
     try:
         steps = []
-        r1 = _run_graphify(["update", ".", "--force"], timeout=240)
+        r1 = _run_graphify(["update", ".", "--force"], timeout=240, check=True)
         steps.append("update:\n" + (r1[-500:] if len(r1) > 500 else r1))
         r2 = _run_graphify(
-            ["cluster-only", ".", "--graph", str(GRAPH_JSON)], timeout=180
+            ["cluster-only", ".", "--graph", str(GRAPH_JSON)], timeout=180, check=True
         )
         steps.append("cluster-only:\n" + (r2[-500:] if len(r2) > 500 else r2))
         if export_vault:
@@ -1478,10 +1533,12 @@ def refresh_graph(export_vault: bool = True, trigger: str = "manual") -> str:
                     "--labels", str(LABELS_JSON),
                     "--dir", str(OBSIDIAN_VAULT),
                 ],
-                timeout=180,
+                timeout=180, check=True,
             )
             steps.append("export obsidian:\n" + (r3[-500:] if len(r3) > 500 else r3))
         stats = _load_graph_stats()
+        if "error" in stats:
+            raise RuntimeError(f"graph.json unreadable: {stats['error']}")
         duration = time.time() - start
         _write_index_state("ok", duration, trigger=trigger)
         _append_changelog(
@@ -1502,8 +1559,6 @@ def refresh_graph(export_vault: bool = True, trigger: str = "manual") -> str:
             extra={"trigger": trigger, "status": "error"},
         )
         raise
-    finally:
-        _release_index_lock()
 
 
 @mcp.tool()
@@ -1995,7 +2050,7 @@ def memory_health() -> str:
 def main():
     import argparse
     default_port = int(os.environ.get("MEMORY_MCP_PORT", "8765"))
-    default_host = os.environ.get("MEMORY_MCP_HOST", "0.0.0.0")
+    default_host = os.environ.get("MEMORY_MCP_HOST", "127.0.0.1")
     parser = argparse.ArgumentParser(description="Unified Memory MCP Server")
     parser.add_argument("--port", type=int, default=default_port,
                         help=f"HTTP port (default: {default_port}, env MEMORY_MCP_PORT)")
@@ -2025,11 +2080,11 @@ def main():
     mcp.settings.host = args.host
     mcp.settings.port = args.port
 
-    print(f"🧠 Memory MCP Server starting on {args.host}:{args.port}")
-    print(f"   Knowledge base: {KNOWLEDGE_BASE}")
-    print(f"   Graph: {_load_graph_stats()}")
-    print(f"   Vault: {len(_list_obsidian_notes())} notes")
-    
+    print(f"🧠 Memory MCP Server starting on {args.host}:{args.port}", file=sys.stderr)
+    print(f"   Knowledge base: {KNOWLEDGE_BASE}", file=sys.stderr)
+    print(f"   Graph: {_load_graph_stats()}", file=sys.stderr)
+    print(f"   Vault: {len(_list_obsidian_notes())} notes", file=sys.stderr)
+
     mcp.run(transport=args.transport)
 
 

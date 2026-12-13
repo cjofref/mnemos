@@ -34,7 +34,7 @@ if [ -n "$ENV_FILE" ] && [ -f "$ENV_FILE" ]; then
 fi
 
 # Defaults (mirror config/memory-mcp.env.example)
-MEMORY_MCP_HOST="${MEMORY_MCP_HOST:-0.0.0.0}"
+MEMORY_MCP_HOST="${MEMORY_MCP_HOST:-127.0.0.1}"
 MEMORY_MCP_PORT="${MEMORY_MCP_PORT:-8765}"
 MEMORY_MCP_LOG="${MEMORY_MCP_LOG:-/tmp/memory-mcp.log}"
 MEMORY_MCP_PID="${MEMORY_MCP_PID:-/tmp/memory-mcp.pid}"

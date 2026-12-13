@@ -16,7 +16,7 @@ this order, first match wins:
 5. Fall through to built-in defaults.
 
 If nothing is found, the scripts run with defaults — you'll get a server bound
-to `0.0.0.0:8765` pointing at `~/knowledge-base/`.
+to `127.0.0.1:8765` pointing at `~/knowledge-base/`.
 
 ## Variables
 
@@ -25,7 +25,7 @@ to `0.0.0.0:8765` pointing at `~/knowledge-base/`.
 | Var | Default | Effect |
 |---|---|---|
 | `MEMORY_KB_DIR` | `~/knowledge-base` | Root of your memory. Everything else derives. |
-| `MEMORY_MCP_HOST` | `0.0.0.0` | Bind address. Set to `127.0.0.1` for local-only. |
+| `MEMORY_MCP_HOST` | `127.0.0.1` | Loopback by default. Set an explicit VPN address for remote clients. |
 | `MEMORY_MCP_PORT` | `8765` | HTTP port. |
 | `MEMORY_MCP_PATH` | `/mcp` | URL path. Rarely needs changing. |
 | `MEMORY_MCP_NAME` | `Memory Unified Server` | Shown in the MCP handshake. |
@@ -36,7 +36,7 @@ to `0.0.0.0:8765` pointing at `~/knowledge-base/`.
 |---|---|---|
 | `MEMORY_MCP_LOG` | `/tmp/memory-mcp.log` | Server stdout/stderr. |
 | `MEMORY_MCP_PID` | `/tmp/memory-mcp.pid` | Process ID (used by `stop`). |
-| `MEMORY_INDEX_LOCK` | `/tmp/memory-mcp-index.lock` | Mutex between `refresh_graph()` and the cron. |
+| `MEMORY_INDEX_LOCK` | `/tmp/memory_mcp_index.lock` | Persistent OS lock file shared by the server and cron. Configure a distinct path per knowledge base. |
 | `MEMORY_NIGHTLY_LOG` | `/tmp/memory-mcp-nightly.log` | Log for the cron script. Auto-rotates at 5 MB. |
 
 ### Individual path overrides (advanced)
@@ -71,6 +71,10 @@ Set these only if you need to place a specific artifact outside `MEMORY_KB_DIR`:
 |---|---|---|
 | `MEMORY_GIT_AUTOCOMMIT` | `1` | Set to `0` to disable the nightly commit + push. |
 | `MEMORY_GIT_AUTHOR` | `memory-mcp <memory-mcp@localhost>` | Author string for auto-commits. |
+
+Run recovery with `bash scripts/nightly-reindex.sh --watchdog` using the same configuration as the server. If today's valid index is present, recovery checks the backup and pushes without rebuilding. The index state is in `MEMORY_INDEX_STATE`. The Git backup state, including the revision pushed and status, is stored under the knowledge base's Git directory at `memory-mcp-backup.json`.
+
+Activate this change during a maintenance window. Wait for any old reindex to finish, restart the server and point the scheduled watchdog at the new command. The former PID check and the new OS lock do not coordinate with each other.
 
 ## Common recipes
 
